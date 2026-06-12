@@ -1,13 +1,4 @@
 ﻿{
-    "mcpServers":  {
-                       "meridian":  {
-                                        "url":  "https://usemeridian.us/mcp",
-                                        "headers":  {
-                                                        "Authorization":  "Bearer REDACTED"
-                                                    },
-                                        "type":  "http"
-                                    }
-                   },
     "hooks":  {
                   "Stop":  [
                                {
@@ -45,4 +36,3 @@
                                   ]
                     }
 }
-
