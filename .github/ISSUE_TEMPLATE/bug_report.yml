@@ -1,6 +1,22 @@
-name: Bug Report
-description: Something isn't working
-labels: ["bug"]
+# 7c82f7c8 — channel labeling for auto-filed GitHub issues (fdaa5b55).
+#
+# This template is the STABLE-channel bug report: picking it (over
+# "Bug Report (Nightly Build)" below) is how the reporter applies the
+# channel:stable label — via which template they choose, not manual
+# tagging. See bug_report_nightly.yml for the nightly-channel twin.
+#
+# There is a third channel state, applied later (not at filing time, via
+# Meridian's patch_sprint_item github_channel field / a maintainer adding
+# the label by hand): channel:graduated — a bug that started as
+# nightly-only noise but is now CONFIRMED reproducing on stable too. That
+# is the signal it needs a real fix before general release, not just
+# expected-nightly churn.
+#
+# NOTE: the nightly deploy channel itself is not live yet (cd9c2bf7). This
+# labeling mechanism is built ahead of that so it is ready once it lands.
+name: Bug Report (Stable)
+description: Something isn't working on the stable release
+labels: ["bug", "channel:stable"]
 body:
   - type: dropdown
     id: os
