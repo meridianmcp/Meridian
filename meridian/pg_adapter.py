@@ -1254,6 +1254,17 @@ CREATE TABLE IF NOT EXISTS project_notes (
     updated_at TEXT NOT NULL DEFAULT ({_TS})
 );
 
+-- project_links: a project's links to the outside sources it works from (see the SQLite schema).
+CREATE TABLE IF NOT EXISTS project_links (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT ({_TS}),
+    updated_at TEXT NOT NULL DEFAULT ({_TS}),
+    PRIMARY KEY (project_id, kind)
+);
+
 CREATE INDEX IF NOT EXISTS idx_goal_project ON goal_states(project_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id, status);
 CREATE INDEX IF NOT EXISTS idx_tasks_project ON task_log(project_id, created_at DESC);
