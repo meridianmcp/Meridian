@@ -21,6 +21,7 @@ from typing import Any
 from PySide6.QtCore import QRunnable, Qt, QThreadPool, QTimer, Slot
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
     QComboBox,
     QGridLayout,
     QHBoxLayout,
@@ -91,7 +92,8 @@ SEARCHING_TEXT = "Searching your Zotero library..."
 NO_RESULTS_TEXT = "No items in your Zotero library match \"{}\"."
 RESULTS_TEXT = "{} result(s) for \"{}\"."
 LIMIT_TEXT = " Showing the first {}; narrow the search to see fewer."
-RESULT_COLUMNS = ("Title", "Authors", "Year", "Zotero key")
+RESULT_COLUMNS = ("Title", "Authors", "Year", "Zotero key", "Collections")
+ONLY_UNCOLLECTED_TEXT = "Only items with no collection"
 SCOPE_HEADING = "Project scope: the Zotero collection each project searches"
 SCOPE_INTRO = (
     "Pick a project, then a library and a collection in your Zotero. Searches for that project read only that "
@@ -479,6 +481,7 @@ class ZoteroPanel(QWidget):
         self._learn_bindings(self._scope_read)
         self._libraries: list[zotero_client.ZoteroLibrary] = []
         self._collections_by_key: dict[str, str] = {}
+        self._result_items: list[ZoteroItem] = []
         self._pending_collection_key = ""
         self._pending_scope_note = ""
         self._action_text = ""
@@ -559,6 +562,10 @@ class ZoteroPanel(QWidget):
         self._search_status = _label(self, "zotero-search-status", SEARCH_HINT)
         layout.addWidget(self._search_status)
 
+        self._only_uncollected = QCheckBox(ONLY_UNCOLLECTED_TEXT, self)
+        self._only_uncollected.setObjectName("zotero-only-uncollected")
+        self._only_uncollected.toggled.connect(self._apply_collection_filter)
+        layout.addWidget(self._only_uncollected)
         self._results = QTableWidget(0, len(RESULT_COLUMNS), self)
         self._results.setObjectName("zotero-results")
         self._results.setHorizontalHeaderLabels(list(RESULT_COLUMNS))
@@ -812,6 +819,8 @@ class ZoteroPanel(QWidget):
         self._scope_collection.setEnabled(True)
         self._scope_collection.blockSignals(False)
         self._set_load_text("collections", "")
+        # Names may have arrived after the results, so the Collections column is written again.
+        self._fill_results(self._result_items)
 
     def _on_scope_project_changed(self, _index: int = 0) -> None:
         project_id = self._selected_project()
@@ -1061,12 +1070,27 @@ class ZoteroPanel(QWidget):
         self._search_status.setText(results_text(self._pending_query, len(items)) + self._pending_scope_note)
 
     def _fill_results(self, items: list[ZoteroItem]) -> None:
+        self._result_items = list(items)
         self._results.setRowCount(len(items))
         for row, item in enumerate(items):
-            for column, value in enumerate((item.title, item.authors, item.year, item.key)):
+            cells = (
+                item.title,
+                item.authors,
+                item.year,
+                item.key,
+                zotero_client.collection_names_text(item, self._collections_by_key),
+            )
+            for column, value in enumerate(cells):
                 cell = QTableWidgetItem(value)
                 cell.setFlags(cell.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 self._results.setItem(row, column, cell)
+        self._apply_collection_filter()
+
+    def _apply_collection_filter(self, _checked: bool = False) -> None:
+        """With the filter on, hide the rows of items that are in a collection. The rows stay in the table."""
+        only_uncollected = self._only_uncollected.isChecked()
+        for row, item in enumerate(self._result_items):
+            self._results.setRowHidden(row, only_uncollected and bool(item.collections))
 
     # ----------------------------------------------------------- bridge and save
 
