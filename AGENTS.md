@@ -575,9 +575,13 @@ canonical data source, and Codex/Cursor get parity through
 ## Git & deploy
 
 - Work on `dev`. **Never commit or push directly to `main`.**
-- Merge `dev → main` to deploy — this **auto-promotes to prod when green**, no HITL needed.
-- **Release tags (`git tag vX.Y.Z` + push) are pre-authorized** — do not hold for HITL.
-  CI runs tests before anything publishes.
+- **No automatic prod deploy (owner decision, 2026-11-15).** A green merge from `dev` into `main` does not deploy, and
+  neither does a direct push to `main` or a `v` tag push. The auto-promote job is disabled (`false &&` in
+  `.github/workflows/deploy.yml`).
+- **Prod deploys need the owner.** The owner runs the deploy workflow's `promote=yes` dispatch (or a `hotfix=yes`
+  dispatch in an emergency). Ask the owner before triggering either one.
+- **Release tags (`git tag vX.Y.Z` + push) still publish release artifacts** through `release.yml`. They no longer
+  start the prod deploy. CI runs tests before anything publishes.
 
 ---
 
