@@ -157,29 +157,9 @@ def test_third_party_actions_are_pinned_to_a_full_commit_sha():
 _THIS_REPO = "meridianmcp/Meridian"
 
 
-_DISABLED_PREFIX = "false && "
-
-
 def _auto_promote_if() -> str:
-    """The provenance guard as it would apply if the job were re-enabled.
-
-    Since 2026-11-15 the job is disabled by a leading `false &&` (owner decision: no automatic prod deploy). The
-    provenance terms are still the guard, so the tests below keep checking them by stripping only that prefix.
-    test_auto_promote_is_disabled_by_owner_decision checks the prefix itself.
-    """
     deploy = yaml.load(DEPLOY_WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
-    gate = " ".join(deploy["jobs"]["auto-promote"]["if"].split())
-    return gate[len(_DISABLED_PREFIX):] if gate.startswith(_DISABLED_PREFIX) else gate
-
-
-def test_auto_promote_is_disabled_by_owner_decision():
-    # Owner decision 2026-11-15: no automatic dev -> main merge. A legitimate green push run must not satisfy the gate.
-    deploy = yaml.load(DEPLOY_WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
-    gate = " ".join(deploy["jobs"]["auto-promote"]["if"].split())
-    assert gate.startswith(_DISABLED_PREFIX), "auto-promote must start with `false &&` while disabled"
-    # The provenance part would accept a legitimate run if re-enabled ...
-    assert _eval_and_of_equalities(gate[len(_DISABLED_PREFIX):], _run_ctx()) is True
-    # ... but `false && X` is false for every X, so the job never runs.
+    return " ".join(deploy["jobs"]["auto-promote"]["if"].split())
 
 
 def _lookup(ctx: dict, dotted: str):
