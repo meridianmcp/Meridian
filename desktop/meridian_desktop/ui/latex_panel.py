@@ -15,12 +15,13 @@ from __future__ import annotations
 import functools
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QRunnable, Qt, QThreadPool, Slot
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
-from meridian_desktop import latex_client
+from meridian_desktop import latex_client, overleaf_session
 from meridian_desktop.latex_client import PROBE_TIMEOUT, EngineStatus
 from meridian_desktop.settings_store import SettingsStore
 from meridian_desktop.ui.delivery import Delivered, shared_delivery
@@ -35,6 +36,7 @@ FAILED_TEXT = "The check failed unexpectedly ({})."
 UNCHECKED_START = (
     "start the LaTeX engine you installed on this computer if it is not running, then press Check again."
 )
+OVERLEAF_UNCHECKED = "Overleaf login: not checked yet."
 
 
 @dataclass(frozen=True)
@@ -141,11 +143,16 @@ class LatexPanel(QWidget):
         settings_store: SettingsStore,
         client: Any = latex_client,
         parent: QWidget | None = None,
+        session_home: Path | None = None,
+        engine_folder: Path | None = None,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("latex-panel")
         self._settings = settings_store
         self._client = client
+        # The home folder holding the engine's Overleaf session, and the engine folder for the login. None means the defaults.
+        self._session_home = session_home
+        self._engine_folder = engine_folder
         self._probed_on_show = False
         self._probing = False
         # Identifies this panel's probes. A plain object, so a job can hold it without holding the panel.
@@ -154,6 +161,7 @@ class LatexPanel(QWidget):
         self._generation = 0
         shared_delivery().delivered.connect(self._on_delivered)
         self._build()
+        self._refresh_overleaf()
 
     # ----------------------------------------------------------- layout
 
@@ -169,6 +177,9 @@ class LatexPanel(QWidget):
         self._start = _label(self, "latex-start", f"How to start: {UNCHECKED_START}")
         layout.addWidget(self._start)
 
+        self._overleaf = _label(self, "latex-overleaf", OVERLEAF_UNCHECKED)
+        layout.addWidget(self._overleaf)
+
         versions = QHBoxLayout()
         self._engine_version = _label(self, "latex-engine-version", engine_version_text(None))
         self._extension_version = _label(self, "latex-extension-version", extension_version_text(None))
@@ -181,10 +192,17 @@ class LatexPanel(QWidget):
         self._check_button = QPushButton("Check again", self)
         self._check_button.setObjectName("latex-check")
         action_row.addWidget(self._check_button)
+        self._login_button = QPushButton("Log in to Overleaf", self)
+        self._login_button.setObjectName("latex-login")
+        action_row.addWidget(self._login_button)
         action_row.addStretch(1)
         layout.addLayout(action_row)
 
+        self._login_result = _label(self, "latex-login-result", "")
+        layout.addWidget(self._login_result)
+
         self._check_button.clicked.connect(self._on_check_clicked)
+        self._login_button.clicked.connect(self._on_login_clicked)
 
     # ----------------------------------------------------------- probe
 
@@ -198,9 +216,20 @@ class LatexPanel(QWidget):
     def _on_check_clicked(self) -> None:
         self._start_probe()
 
+    @Slot()
+    def _on_login_clicked(self) -> None:
+        # Opens the engine's login window for the person to sign in. The panel does not wait for it.
+        folder = self._engine_folder if self._engine_folder is not None else overleaf_session.engine_dir()
+        self._login_result.setText(overleaf_session.start_login(folder).message)
+
+    def _refresh_overleaf(self) -> None:
+        """Show whether a session is saved. This reads one small local file and never shows the cookie."""
+        self._overleaf.setText(overleaf_session.read_session_status(self._session_home).text)
+
     def _start_probe(self) -> None:
         if self._probing:
             return
+        self._refresh_overleaf()
         self._probing = True
         self._generation += 1
         generation = self._generation
