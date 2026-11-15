@@ -19,6 +19,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# AWS support (EC2 and SageMaker reads). Optional: the default install does not carry boto3.
+# Install from the desktop source folder with: pip install ".[aws]"  (pinned, checked on PyPI; at least two weeks old)
+aws = [
+    "boto3==1.43.123",
+]
 dev = [
     "pytest",
     "pytest-qt",
