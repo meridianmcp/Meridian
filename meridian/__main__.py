@@ -40,6 +40,28 @@ if __package__ is None or __package__ == "":
     __package__ = "meridian"
 
 
+def listening_pids(netstat_output: str, port: int) -> list[int]:
+    """The PIDs that LISTEN on exactly this TCP port, read from `netstat -ano` output.
+
+    Client connections, other states and other ports are never returned. The old Windows check matched any line
+    containing ":<port>" and killed the owner of the first one, which could be a client connected to the port, so
+    a tunnel started next to a supervisor could take the supervisor down with it. ":18808" does not match 8808.
+    """
+    pids: list[int] = []
+    suffix = f":{port}"
+    for line in netstat_output.splitlines():
+        parts = line.split()
+        if len(parts) < 5 or parts[0].upper() != "TCP":
+            continue
+        local_address, state, owner = parts[1], parts[3], parts[-1]
+        if state.upper() != "LISTENING" or not local_address.endswith(suffix) or not owner.isdigit():
+            continue
+        pid = int(owner)
+        if pid > 0 and pid not in pids:
+            pids.append(pid)
+    return pids
+
+
 def _kill_port(port: int) -> None:
     """Kill any process listening on the given port before starting.
 
@@ -56,19 +78,15 @@ def _kill_port(port: int) -> None:
         except OSError:
             return  # timed out / unreachable → treat as free, don't hang
     if sys.platform == "win32":
-        result = subprocess.run(
-            f"netstat -ano | findstr :{port}",
-            shell=True, capture_output=True, text=True,
-        )
-        for line in result.stdout.splitlines():
-            parts = line.split()
-            if parts and parts[-1].isdigit():
-                pid = int(parts[-1])
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except OSError:
-                    pass
-                break
+        result = subprocess.run(["netstat", "-ano"], capture_output=True, text=True)
+        own = {os.getpid(), os.getppid()}
+        for pid in listening_pids(result.stdout, port):
+            if pid in own:
+                continue
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
     else:
         result = subprocess.run(
             ["lsof", "-ti", f":{port}"], capture_output=True, text=True
