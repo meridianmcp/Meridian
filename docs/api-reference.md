@@ -1150,6 +1150,9 @@ No auth required.
 | `PATCH` | `/projects/{project_id}/icon` | G4.17 — set or clear the single-emoji icon for a project |
 | `GET` | `/projects/{project_id}/insights` | Project insights, newest first. ``?horizon=permanent\|year\|quarter`` filters |
 | `POST` | `/projects/{project_id}/insights` | Create a strategic insight (title required; horizon defaults to 'quarter') |
+| `GET` | `/projects/{project_id}/links` | The project's links to outside sources (Overleaf project, local folder), one per kind |
+| `DELETE` | `/projects/{project_id}/links/{kind}` | Remove the project's link of one kind |
+| `PUT` | `/projects/{project_id}/links/{kind}` | Save the project's link of one kind. The body is {"external_id": "...", "label": "..."} |
 | `GET` | `/projects/{project_id}/notes` | Project notes (newest first). ``?tag=X`` filters by tag; ``?query=X`` searches title+body |
 | `POST` | `/projects/{project_id}/notes` | Create a new note. Body: {title, body, tags?} |
 | `DELETE` | `/projects/{project_id}/notes/{note_id}` | Hard-delete a note. Returns 204 or 404 |

@@ -586,6 +586,18 @@ CREATE TABLE IF NOT EXISTS project_notes (
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- project_links: a project's links to the outside sources it works from. One row per kind: overleaf (the
+-- Overleaf project id) or folder (a local folder). label is a name people read.
+CREATE TABLE IF NOT EXISTS project_links (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (project_id, kind)
+);
+
 -- v2.4 — hitl_requests: human-in-the-loop coordination queue. Sessions
 -- can pause waiting for a human answer (urgency='blocking') or surface a
 -- non-blocking question (urgency='normal'/'high'). assigned_to routes to
@@ -11737,6 +11749,82 @@ async def _unique_proposal_nickname(
 # The closed ``project_notes.note_kind`` vocabulary (NULL == 'wiki' to readers).
 # 'finding' is the kind save_finding writes (fe0b0331).
 _PROJECT_NOTE_KINDS = ("wiki", "insight", "reference", "code", "document", "finding")
+
+
+# ---------------------------------------------------------------- project links
+
+PROJECT_LINK_KINDS = ("overleaf", "folder")
+PROJECT_LINK_MAX_LEN = 300
+_PROJECT_LINK_COLS = "project_id, kind, external_id, label, created_at, updated_at"
+
+
+async def set_project_link(
+    db: aiosqlite.Connection,
+    project_id: str,
+    kind: str,
+    external_id: str,
+    label: str = "",
+) -> dict[str, Any] | None:
+    """Save the project's link of one kind, replacing the link of that kind if there is one.
+
+    ``kind`` is ``overleaf`` (the Overleaf project id) or ``folder`` (a local folder).
+    ``external_id`` is the outside id and ``label`` is a name people read. Unknown kinds,
+    empty or over-long values, and text that looks like a secret raise ValueError, and
+    nothing is written.
+    """
+    if kind not in PROJECT_LINK_KINDS:
+        raise ValueError("link kind must be overleaf or folder")
+    external_id = (external_id or "").strip()
+    label = (label or "").strip()
+    if not external_id or len(external_id) > PROJECT_LINK_MAX_LEN:
+        raise ValueError(f"external_id must be 1 to {PROJECT_LINK_MAX_LEN} characters")
+    if len(label) > PROJECT_LINK_MAX_LEN:
+        raise ValueError(f"label must be at most {PROJECT_LINK_MAX_LEN} characters")
+    from meridian.secret_redaction import check_for_secrets
+
+    check_for_secrets(external_id, context="project link")
+    check_for_secrets(label, context="project link")
+    await db.execute(
+        "DELETE FROM project_links WHERE project_id = ? AND kind = ?",
+        (project_id, kind),
+    )
+    await db.execute(
+        "INSERT INTO project_links (project_id, kind, external_id, label) VALUES (?, ?, ?, ?)",
+        (project_id, kind, external_id, label),
+    )
+    await db.commit()
+    return await get_project_link(db, project_id, kind)
+
+
+async def get_project_link(
+    db: aiosqlite.Connection, project_id: str, kind: str
+) -> dict[str, Any] | None:
+    """The project's link of one kind, or None when it has none."""
+    cursor = await db.execute(
+        f"SELECT {_PROJECT_LINK_COLS} FROM project_links WHERE project_id = ? AND kind = ?",
+        (project_id, kind),
+    )
+    row = await cursor.fetchone()
+    return dict(row) if row else None
+
+
+async def get_project_links(db: aiosqlite.Connection, project_id: str) -> list[dict[str, Any]]:
+    """Every link of the project, ordered by kind."""
+    cursor = await db.execute(
+        f"SELECT {_PROJECT_LINK_COLS} FROM project_links WHERE project_id = ? ORDER BY kind",
+        (project_id,),
+    )
+    return [dict(row) for row in await cursor.fetchall()]
+
+
+async def delete_project_link(db: aiosqlite.Connection, project_id: str, kind: str) -> bool:
+    """Remove the project's link of one kind. True when a row was removed."""
+    cursor = await db.execute(
+        "DELETE FROM project_links WHERE project_id = ? AND kind = ?",
+        (project_id, kind),
+    )
+    await db.commit()
+    return (cursor.rowcount or 0) > 0
 
 
 async def add_project_note(
