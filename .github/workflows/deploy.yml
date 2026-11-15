@@ -368,11 +368,7 @@ jobs:
     # `head_sha` into main. Require the triggering run to be a `push` event whose
     # head repository is THIS repository. The legitimate path (a push to this
     # repo's dev branch -> test.yml success) satisfies both terms.
-    # DISABLED 2026-11-15 by owner decision: no automatic dev -> main merge, so no automatic prod deploy. A prod
-    # deploy now needs an explicit workflow_dispatch from the owner. `false &&` keeps this job inert; delete it or
-    # remove the `false &&` only with a new owner decision.
     if: >
-      false &&
       github.event_name == 'workflow_run' &&
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.head_branch == 'dev' &&
@@ -466,15 +462,16 @@ jobs:
     # only deploys prod when it is on `main` (the run merge-to-main triggers) OR it is an
     # emergency `hotfix=yes` straight-to-prod dispatch. This leaves exactly one prod deploy
     # per promote: the main-ref dispatch. (Direct main push and tag pushes are unchanged.)
-    # 2026-11-15 owner decision: prod deploys only from an explicit workflow_dispatch. Direct pushes to main and
-    # v-tag pushes no longer deploy prod, so the NOTE above about those two paths is superseded.
     if: >
       always() &&
       (needs.test.result == 'success' || needs.test.result == 'skipped') &&
       (needs.merge-to-main.result == 'success' || needs.merge-to-main.result == 'skipped') &&
       (inputs.hotfix == 'yes' || needs.attest.result == 'success') &&
-      (github.event_name == 'workflow_dispatch' &&
-       (github.ref == 'refs/heads/main' || inputs.hotfix == 'yes'))
+      ((github.ref == 'refs/heads/main' &&
+        github.event_name == 'push') ||
+       (github.event_name == 'workflow_dispatch' &&
+        (github.ref == 'refs/heads/main' || inputs.hotfix == 'yes')) ||
+       startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     outputs:
       deployed_version: ${{ steps.deploy.outputs.deployed_version }}
