@@ -183,7 +183,7 @@ def test_a_project_not_in_the_list_is_named_by_its_id_and_a_missing_parent_is_to
 
 def test_the_picker_covers_every_project_including_subprojects_sorted_by_path():
     projects = [project("z", "Zeta"), project(PID2, "Core", PID), project(PID, "Alpha")]
-    assert picker_choices(projects) == ((PID, "Alpha"), (PID2, "Alpha › Core"), ("z", "Zeta"))
+    assert picker_choices(projects) == ((PID, "Alpha"), (PID2, "    Core"), ("z", "Zeta"))
 
 
 def test_the_tree_lists_the_picked_project_then_its_children_by_name_depth_first():

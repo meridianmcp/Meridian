@@ -928,13 +928,13 @@ def test_subprojects_are_grouped_under_the_picked_project_in_tree_order(qtbot):
     assert "Grouped by project: 3 shown, including subprojects." in status_of(panel)
 
 
-def test_the_project_picker_covers_subprojects_by_their_path(qtbot):
+def test_the_project_picker_covers_subprojects_as_an_indented_tree(qtbot):
     panel, _routed = tree_panel(qtbot)
     combo = picker_of(panel)
     assert [combo.itemText(index) for index in range(combo.count())] == [
         "Alpha",
-        ALPHA_CORE,
-        ALPHA_CORE_PARSER,
+        "    Core",
+        "        Parser",
         "Beta",
     ]
 

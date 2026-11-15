@@ -220,11 +220,88 @@ def project_label(project_id: str, projects: Mapping[str, Project]) -> str:
     return PATH_SEPARATOR.join(reversed(parts))
 
 
-def picker_choices(projects: Sequence[Project]) -> tuple[tuple[str, str], ...]:
-    """(project_id, path label) for every project, subprojects included, sorted by path. This fills the picker."""
+PICKER_INDENT = "    "
+
+
+def picker_items(
+    projects: Sequence[Project],
+    active: frozenset[str],
+    only_active: bool,
+    chosen: str = "",
+) -> tuple[tuple[str, str, bool], ...]:
+    """(project_id, label, selectable) in tree order.
+
+    Without the switch every project is listed and selectable. With it, a project is listed when it is active
+    (selectable) or has an active subproject (listed for its indent, not selectable). The chosen project is always
+    listed, greyed out when it is not active. Any other project is left out.
+    """
+    tree = picker_choices(projects)
+    if not only_active:
+        return tuple((pid, label, True) for pid, label in tree)
+    children: dict[str, list[str]] = {}
     names = _index(projects)
-    pairs = [(project.project_id, project_label(project.project_id, names)) for project in projects]
-    return tuple(sorted(pairs, key=lambda pair: (pair[1].casefold(), pair[0])))
+    for project in projects:
+        parent = project.parent_id
+        if parent and parent != project.project_id and parent in names:
+            children.setdefault(parent, []).append(project.project_id)
+
+    def has_active_below(pid: str) -> bool:
+        stack = list(children.get(pid, []))
+        seen: set[str] = set()
+        while stack:
+            child = stack.pop()
+            if child in seen:
+                continue
+            seen.add(child)
+            if child in active:
+                return True
+            stack.extend(children.get(child, []))
+        return False
+
+    items: list[tuple[str, str, bool]] = []
+    for pid, label in tree:
+        if pid in active:
+            items.append((pid, label, True))
+        elif pid == chosen or has_active_below(pid):
+            items.append((pid, label, False))
+    return tuple(items)
+
+
+def _by_name(project: Project) -> tuple[str, str]:
+    return (project.name.casefold(), project.project_id)
+
+
+def picker_choices(projects: Sequence[Project]) -> tuple[tuple[str, str], ...]:
+    """(project_id, label) for every project in tree order: each top-level project by name, then its subprojects depth
+    first, each level indented PICKER_INDENT further. A project in a parent loop still appears once. This fills the picker."""
+    names = _index(projects)
+    children: dict[str, list[Project]] = {}
+    for project in projects:
+        parent = project.parent_id
+        if parent and parent != project.project_id and parent in names:
+            children.setdefault(parent, []).append(project)
+    roots = [
+        project
+        for project in projects
+        if not (project.parent_id and project.parent_id != project.project_id and project.parent_id in names)
+    ]
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def walk(project: Project, depth: int) -> None:
+        if project.project_id in seen:
+            return
+        seen.add(project.project_id)
+        out.append((project.project_id, PICKER_INDENT * depth + project.name))
+        for child in sorted(children.get(project.project_id, []), key=_by_name):
+            walk(child, depth + 1)
+
+    for project in sorted(roots, key=_by_name):
+        walk(project, 0)
+    # Projects only reachable through a parent loop have no root above them, so they are added last.
+    for project in sorted(projects, key=_by_name):
+        walk(project, 0)
+    return tuple(out)
 
 
 def project_tree(root_id: str, projects: Sequence[Project]) -> tuple[tuple[tuple[str, str, int], ...], int]:
@@ -828,20 +905,43 @@ class SessionsPanel(QWidget):
             self._checked_at = datetime.now(timezone.utc)
             self._render()
 
-    def _fill_picker(self, projects: Sequence[Project], chosen: str) -> None:
-        choices = picker_choices(projects)
+    def _fill_picker(
+        self,
+        projects: Sequence[Project],
+        chosen: str,
+        active: frozenset[str] = frozenset(),
+        only_active: bool = False,
+    ) -> None:
+        items = picker_items(projects, active, only_active, chosen)
         self._combo.blockSignals(True)
         try:
             current = [
-                (self._combo.itemData(index), self._combo.itemText(index)) for index in range(self._combo.count())
+                (
+                    self._combo.itemData(index),
+                    self._combo.itemText(index),
+                    self._combo.model().item(index).isEnabled(),
+                )
+                for index in range(self._combo.count())
             ]
-            if current != list(choices):
+            if current != list(items):
                 self._combo.clear()
-                for pid, label in choices:
+                for pid, label, selectable in items:
                     self._combo.addItem(label, pid)
+                    self._combo.model().item(self._combo.count() - 1).setEnabled(selectable)
             self._combo.setCurrentIndex(self._combo.findData(chosen) if chosen else -1)
         finally:
             self._combo.blockSignals(False)
+
+    def _refresh_picker(self, now: datetime, only_active: bool) -> None:
+        """Re-fill the picker from the groups on screen. A project with an active session in them is selectable."""
+        if not self._projects or not self._groups:
+            return
+        active = frozenset(
+            group.project_id
+            for group in self._groups
+            if group.result.state == SESSIONS and any(row_is_active(row, now) for row in group.result.rows)
+        )
+        self._fill_picker(self._projects, self._groups[0].project_id, active, only_active)
 
     # ----------------------------------------------------------- drawing
 
@@ -884,6 +984,7 @@ class SessionsPanel(QWidget):
         table.verticalScrollBar().setValue(scroll)
         if selected in headers:
             table.setCurrentCell(headers[selected], 0)
+        self._refresh_picker(now, only_active)
         checked = format_local(self._checked_at) if self._checked_at is not None else ""
         status = summary_text(
             self._root,

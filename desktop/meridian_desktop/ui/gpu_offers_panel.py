@@ -62,7 +62,12 @@ COLUMNS = (
 TIER_CHOICES = (("Any cloud", TIER_ANY), ("Secure cloud", TIER_SECURE), ("Community cloud", TIER_COMMUNITY))
 NOT_OFFERED_TEXT = "not offered"
 ANY_MAKER_TEXT = "Any maker"
-IN_STOCK_TEXT = "In stock only"
+IN_STOCK_TEXT = "Has some capacity now (hides NONE)"
+STOCK_MEANING_TEXT = (
+    "Stock is RunPod's capacity level for this GPU: NONE, LOW, MEDIUM or HIGH. NONE means RunPod reports no GPUs of this "
+    "type available. LOW means very few are available (RunPod's own definition). RunPod does not define MEDIUM or HIGH. "
+    "Capacity can change at any moment, so a listed GPU can still fail to start."
+)
 SORT_CHOICES = (
     ("Sort: name", "name"),
     ("Memory, most first", "memory_desc"),
@@ -198,6 +203,7 @@ class GpuOffersPanel(QWidget):
         self._status = _label(self, "gpu-offers-status", UNCHECKED_TEXT)
         layout.addWidget(self._status)
         layout.addWidget(_label(self, "gpu-offers-reference-note", REFERENCE_NOTE_TEXT))
+        layout.addWidget(_label(self, "gpu-offers-stock-note", STOCK_MEANING_TEXT))
 
         filters = QHBoxLayout()
         self._name = QLineEdit(self)
