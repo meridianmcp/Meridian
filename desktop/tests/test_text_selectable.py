@@ -46,10 +46,13 @@ def test_every_label_with_text_is_selectable(qtbot, settings_path):
 
 def test_read_only_plain_text_panes_are_selectable(qtbot, settings_path):
     window = _window(qtbot, settings_path)
-    # The one Logs view lives in Settings, Diagnostics. Its four log panes, the recent tunnel log on the Tunnel tab, and the
-    # held-lines box in the Zotero tab, are the only read-only plain-text panes in the window. Each one must be selectable.
+    # The one Logs view lives in Settings, Diagnostics. Its four log panes, the recent tunnel log on the Tunnel tab, the
+    # held-lines box in the Zotero tab, and the section text and flags on the Instructions tab, are the only read-only
+    # plain-text panes in the window. Each one must be selectable.
     panes = [pane for pane in window.findChildren(QPlainTextEdit) if pane.isReadOnly()]
     assert sorted(pane.objectName() for pane in panes) == [
+        "instructions-detail",
+        "instructions-flags",
         "logs-control-text",
         "logs-desktop-text",
         "logs-runner-text",

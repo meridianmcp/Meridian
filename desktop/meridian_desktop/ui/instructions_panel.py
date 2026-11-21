@@ -1,0 +1,406 @@
+"""The Instructions tab: the AI instruction files this computer reads, split into parts, each labelled with who writes it.
+
+It shows what meridian_desktop.instruction_sources.load_snapshot returns. Each file is one row. Selecting a file lists its
+sections, and selecting a section shows its text, with any secret-shaped value already redacted. Flags are listed below.
+Filters narrow the section list by label, by the Meridian tag, to flagged sections, or by heading text.
+
+The tab only reads. No file is edited, created or deleted, and nothing is sent anywhere.
+
+Each read runs on the thread pool through the injected provider, so the window stays responsive. The tab reads once when
+it is first shown, and again each time Refresh is pressed. A second press while a read is running does nothing. The
+read is not cancelled: a read on a stuck disk holds Refresh until it returns.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from datetime import datetime
+
+from PySide6.QtCore import QRunnable, QThreadPool, Qt, Slot
+from PySide6.QtGui import QShowEvent
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QCheckBox,
+    QComboBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from meridian_desktop.instruction_sources import (
+    LABEL_GLOSS,
+    LABEL_TEXT,
+    Flag,
+    Label,
+    Section,
+    Snapshot,
+)
+from meridian_desktop.ui.delivery import Delivered, shared_delivery
+from meridian_desktop.ui.text import SELECTABLE_TEXT, enable_table_copy, enable_widget_copy, make_selectable
+
+HEADING_TEXT = "Instructions"
+INTRO_TEXT = (
+    "The AI instruction files this computer reads, split into parts. Each part says who writes it, and flags point at "
+    "things worth a look. Read-only: no file is edited, and nothing is sent anywhere."
+)
+REFRESH_TEXT = "Refresh"
+WAITING_TEXT = "Press Refresh to read the instruction files. Nothing is edited."
+CHECKING_TEXT = "Reading the instruction files. Nothing is edited."
+FAILED_TEXT = "The instruction files could not be read ({})."
+NO_CHECKOUT_TEXT = "No Meridian checkout is set in Settings, so only the global files are read."
+FILE_COLUMNS = ("File", "Checked in", "Size", "Flags", "Note")
+SECTION_COLUMNS = ("Lines", "Section", "Label", "Meridian", "Size", "Flags")
+ALL_LABELS = "All labels"
+CODEX_CAP_TEXT = "{kib:.1f} of 32 KiB read by Codex (estimate)"
+CODEX_OVER_TEXT = "{kib:.1f} KiB across the two AGENTS.md files, over the 32 KiB Codex cap (estimate)"
+
+
+class _ReadJob(QRunnable):
+    """Run one read on the thread pool and hand the snapshot, or a failure, back to the panel."""
+
+    def __init__(self, provider: Callable[[], Snapshot], deliver: Callable[[object], None]) -> None:
+        super().__init__()
+        self.setAutoDelete(True)
+        self._provider = provider
+        self._deliver = deliver
+
+    def run(self) -> None:
+        try:
+            result: object = self._provider()
+        except Exception as exc:  # noqa: BLE001 - a worker must never raise into the pool
+            # The class name only: an exception's text could hold a path or a value.
+            result = exc.__class__.__name__
+        try:
+            self._deliver(result)
+        except RuntimeError:
+            pass  # the panel was deleted while the read ran
+
+
+class InstructionsPanel(QWidget):
+    """The Instructions page: a file table, a section table for the selected file, the section text, and the flags."""
+
+    def __init__(self, provider: Callable[[], Snapshot], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("instructions-panel")
+        self._provider = provider
+        self._busy = False
+        self._read_once = False
+        self._generation = 0
+        self._owner = object()
+        self._snapshot: Snapshot | None = None
+        self._file_name: str | None = None
+
+        heading = make_selectable(QLabel(HEADING_TEXT))
+        heading.setObjectName("instructions-heading")
+        intro = make_selectable(QLabel(INTRO_TEXT))
+        intro.setObjectName("instructions-intro")
+        intro.setWordWrap(True)
+
+        self._refresh = QPushButton(REFRESH_TEXT)
+        self._refresh.setObjectName("instructions-refresh")
+        self._refresh.clicked.connect(lambda _checked=False: self.refresh())
+
+        self._checkout = make_selectable(QLabel(""))
+        self._checkout.setObjectName("instructions-checkout")
+        self._checkout.setTextFormat(Qt.TextFormat.PlainText)
+        self._checkout.setWordWrap(True)
+
+        legend_lines = [f"{LABEL_TEXT[label]}: {LABEL_GLOSS[label]}" for label in Label]
+        self._legend = make_selectable(QLabel("\n".join(legend_lines)))
+        self._legend.setObjectName("instructions-legend")
+        self._legend.setTextFormat(Qt.TextFormat.PlainText)
+        self._legend.setWordWrap(True)
+
+        self._files = QTableWidget(0, len(FILE_COLUMNS))
+        self._files.setObjectName("instructions-files")
+        self._files.setHorizontalHeaderLabels(list(FILE_COLUMNS))
+        self._files.verticalHeader().setVisible(False)
+        self._files.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._files.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._files.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self._files.horizontalHeader().setStretchLastSection(True)
+        self._files.itemSelectionChanged.connect(self._on_file_selected)
+        enable_table_copy(self._files)
+
+        self._label_filter = QComboBox()
+        self._label_filter.setObjectName("instructions-filter")
+        self._label_filter.addItem(ALL_LABELS, None)
+        for label in Label:
+            self._label_filter.addItem(LABEL_TEXT[label], label)
+        self._label_filter.currentIndexChanged.connect(lambda _index: self._fill_sections())
+
+        self._meridian_only = QCheckBox("Meridian-related only")
+        self._meridian_only.setObjectName("instructions-meridian")
+        self._meridian_only.toggled.connect(lambda _on: self._fill_sections())
+
+        self._flagged_only = QCheckBox("Flagged only")
+        self._flagged_only.setObjectName("instructions-flagged")
+        self._flagged_only.toggled.connect(lambda _on: self._fill_sections())
+
+        self._search = QLineEdit()
+        self._search.setObjectName("instructions-search")
+        self._search.setPlaceholderText("Search section headings")
+        self._search.textChanged.connect(lambda _text: self._fill_sections())
+
+        self._sections = QTableWidget(0, len(SECTION_COLUMNS))
+        self._sections.setObjectName("instructions-sections")
+        self._sections.setHorizontalHeaderLabels(list(SECTION_COLUMNS))
+        self._sections.verticalHeader().setVisible(False)
+        self._sections.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._sections.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._sections.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self._sections.horizontalHeader().setStretchLastSection(True)
+        self._sections.itemSelectionChanged.connect(self._on_section_selected)
+        enable_table_copy(self._sections)
+
+        self._detail = QPlainTextEdit()
+        self._detail.setObjectName("instructions-detail")
+        self._detail.setReadOnly(True)
+        self._detail.setTextInteractionFlags(SELECTABLE_TEXT)
+        self._detail.setPlainText("Select a section to read it here.")
+        enable_widget_copy(self._detail)
+
+        self._flags_heading = make_selectable(QLabel("Flags (0)"))
+        self._flags_heading.setObjectName("instructions-flags-heading")
+        self._flags = QPlainTextEdit()
+        self._flags.setObjectName("instructions-flags")
+        self._flags.setReadOnly(True)
+        self._flags.setTextInteractionFlags(SELECTABLE_TEXT)
+        self._flags.setMaximumBlockCount(500)
+        enable_widget_copy(self._flags)
+
+        self._codex = QProgressBar()
+        self._codex.setObjectName("instructions-codex")
+        self._codex.setTextVisible(True)
+        self._codex.setRange(0, 1)
+        self._codex.setValue(0)
+
+        self._status = make_selectable(QLabel(WAITING_TEXT))
+        self._status.setObjectName("instructions-status")
+        self._status.setTextFormat(Qt.TextFormat.PlainText)
+        self._status.setWordWrap(True)
+
+        top = QHBoxLayout()
+        top.addWidget(heading)
+        top.addStretch(1)
+        top.addWidget(self._refresh)
+
+        filters = QHBoxLayout()
+        filters.addWidget(self._label_filter)
+        filters.addWidget(self._meridian_only)
+        filters.addWidget(self._flagged_only)
+        filters.addWidget(self._search, 1)
+
+        layout = QVBoxLayout(self)
+        layout.addLayout(top)
+        layout.addWidget(intro)
+        layout.addWidget(self._checkout)
+        layout.addWidget(self._legend)
+        layout.addWidget(self._files)
+        layout.addWidget(self._codex)
+        layout.addLayout(filters)
+        layout.addWidget(self._sections)
+        layout.addWidget(self._detail)
+        layout.addWidget(self._flags_heading)
+        layout.addWidget(self._flags)
+        layout.addWidget(self._status)
+
+        shared_delivery().delivered.connect(self._on_delivered)
+
+    # ----------------------------------------------------------- reading
+
+    def refresh(self) -> None:
+        """Read the files on the thread pool. A call while a read is running does nothing."""
+        if self._busy:
+            return
+        self._busy = True
+        self._generation += 1
+        generation = self._generation
+        self._refresh.setEnabled(False)
+        self._status.setText(CHECKING_TEXT)
+        owner = self._owner
+        delivery = shared_delivery()
+        QThreadPool.globalInstance().start(
+            _ReadJob(
+                self._provider,
+                lambda result: delivery.delivered.emit(Delivered(owner, (generation, result))),
+            )
+        )
+
+    @Slot(object)
+    def _on_delivered(self, item: object) -> None:
+        # Runs on the GUI thread. A result for another panel is dropped here, and so is one a newer Refresh superseded.
+        if not isinstance(item, Delivered) or item.owner is not self._owner:
+            return
+        if not isinstance(item.value, tuple) or len(item.value) != 2:
+            return
+        generation, result = item.value
+        if generation != self._generation:
+            return
+        self._busy = False
+        self._refresh.setEnabled(True)
+        if isinstance(result, Snapshot):
+            self._show(result)
+            self._status.setText(f"Read at {datetime.now().strftime('%H:%M')}. Nothing is edited.")
+        else:
+            self._status.setText(FAILED_TEXT.format(result if isinstance(result, str) else "unknown"))
+
+    # ----------------------------------------------------------- showing
+
+    def _show(self, snapshot: Snapshot) -> None:
+        self._snapshot = snapshot
+        self._checkout.setText(
+            f"Reading project files from: {snapshot.checkout}" if snapshot.checkout else NO_CHECKOUT_TEXT
+        )
+        self._show_codex(snapshot)
+        self._show_flags(snapshot.flags)
+
+        previous = self._file_name
+        self._files.blockSignals(True)
+        self._files.setRowCount(0)
+        target_row = 0
+        for index, file in enumerate(snapshot.files):
+            row = self._files.rowCount()
+            self._files.insertRow(row)
+            flag_count = len(file.flags)
+            cells = (
+                file.name,
+                "Yes" if file.checked_in else "No (not in git)",
+                _size_text(file.size_bytes) if file.present else "",
+                str(flag_count) if flag_count else "",
+                file.note if file.note else ("" if file.present else "not found"),
+            )
+            for column, text in enumerate(cells):
+                self._files.setItem(row, column, QTableWidgetItem(text))
+            if file.name == previous:
+                target_row = index
+        self._files.blockSignals(False)
+        if snapshot.files:
+            self._files.selectRow(target_row)
+        self._on_file_selected()
+
+    def _show_codex(self, snapshot: Snapshot) -> None:
+        kib = snapshot.codex_bytes / 1024
+        self._codex.setRange(0, snapshot.codex_cap)
+        self._codex.setValue(min(snapshot.codex_bytes, snapshot.codex_cap))
+        if snapshot.codex_bytes > snapshot.codex_cap:
+            self._codex.setFormat(CODEX_OVER_TEXT.format(kib=kib))
+        else:
+            self._codex.setFormat(CODEX_CAP_TEXT.format(kib=kib))
+
+    def _show_flags(self, flags: tuple[Flag, ...]) -> None:
+        self._flags_heading.setText(f"Flags ({len(flags)})")
+        lines = []
+        for flag in flags:
+            where = f"{flag.file}:{flag.line}" if flag.line is not None else flag.file
+            lines.append(f"[{flag.severity.value}] {where} - {flag.message}")
+        self._flags.setPlainText("\n".join(lines) if lines else "No flags.")
+
+    @Slot()
+    def _on_file_selected(self) -> None:
+        rows = self._files.selectionModel().selectedRows() if self._files.selectionModel() else []
+        if self._snapshot is None or not rows:
+            self._file_name = None
+            self._sections.setRowCount(0)
+            self._detail.setPlainText("")
+            return
+        index = rows[0].row()
+        self._file_name = self._snapshot.files[index].name
+        self._fill_sections()
+
+    def _selected_file(self):
+        if self._snapshot is None or self._file_name is None:
+            return None
+        for file in self._snapshot.files:
+            if file.name == self._file_name:
+                return file
+        return None
+
+    def _visible_sections(self) -> list[Section]:
+        file = self._selected_file()
+        if file is None:
+            return []
+        wanted_label = self._label_filter.currentData()
+        needle = self._search.text().strip().lower()
+        out: list[Section] = []
+        for section in file.sections:
+            if wanted_label is not None and section.label != wanted_label:
+                continue
+            if self._meridian_only.isChecked() and not section.meridian_related:
+                continue
+            if self._flagged_only.isChecked() and not section.flags:
+                continue
+            if needle and needle not in section.title.lower():
+                continue
+            out.append(section)
+        return out
+
+    def _fill_sections(self) -> None:
+        self._sections.blockSignals(True)
+        self._sections.setRowCount(0)
+        visible = self._visible_sections()
+        for section in visible:
+            row = self._sections.rowCount()
+            self._sections.insertRow(row)
+            cells = (
+                f"{section.start_line}-{section.end_line}",
+                section.title,
+                LABEL_TEXT[section.label],
+                "Yes" if section.meridian_related else "",
+                _size_text(section.size_bytes),
+                str(len(section.flags)) if section.flags else "",
+            )
+            for column, text in enumerate(cells):
+                item = QTableWidgetItem(text)
+                item.setToolTip(section.reason)
+                self._sections.setItem(row, column, item)
+        self._sections.blockSignals(False)
+        self._sections.clearSelection()
+        file = self._selected_file()
+        if file is not None and not file.sections:
+            note = file.note[:1].upper() + file.note[1:] if file.note else ""
+            self._detail.setPlainText(f"{note}." if note else "This file has no sections.")
+        elif visible:
+            self._sections.selectRow(0)
+        else:
+            self._detail.setPlainText("No section matches the filters.")
+        self._on_section_selected()
+
+    @Slot()
+    def _on_section_selected(self) -> None:
+        rows = self._sections.selectionModel().selectedRows() if self._sections.selectionModel() else []
+        visible = self._visible_sections()
+        if not rows or rows[0].row() >= len(visible):
+            return
+        section = visible[rows[0].row()]
+        header = [
+            f"{LABEL_TEXT[section.label]}: {section.reason}",
+            f"Lines {section.start_line}-{section.end_line}, {_size_text(section.size_bytes)}.",
+        ]
+        for flag in section.flags:
+            header.append(f"[{flag.severity.value}] {flag.message}")
+        self._detail.setPlainText("\n".join(header) + "\n\n" + section.body)
+
+    # ----------------------------------------------------------- events
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        if not self._read_once:
+            self._read_once = True
+            self.refresh()
+
+
+def _size_text(size: int) -> str:
+    if size < 1024:
+        return f"{size} B"
+    return f"{size / 1024:.1f} KiB"
+
+
+__all__ = ["FILE_COLUMNS", "InstructionsPanel", "REFRESH_TEXT", "SECTION_COLUMNS"]
