@@ -78,7 +78,7 @@ from meridian_desktop.hosted_client import Transport
 from meridian_desktop.restart_check import RestartWatch
 from meridian_desktop.runner_client import RunnerClient, RunnerResult
 from meridian_desktop.secret_store import RUNPOD_ACCOUNT, RUNPOD_SERVICE, KeyringSecretStore, SecretStore
-from meridian_desktop.instruction_sources import Snapshot, discover_checkouts, load_snapshot
+from meridian_desktop.instruction_sources import Snapshot, discover_checkouts, load_snapshot, session_checkouts
 from meridian_desktop.settings_store import HOSTED_MODE, SettingsStore, SettingsUnreadable
 from meridian_desktop.tools_status import ToolsStatus, read_tools_status
 from meridian_desktop.tunnel_status import BAR_CHECKING_TEXT, DEPENDENCY_TEXT, bar_texts, read_tunnel_status
@@ -380,10 +380,14 @@ def _saved_instructions(store: SettingsStore) -> Callable[[str | None], Snapshot
         chosen = (checkout or saved).strip()
         home = Path.home()
         snapshot = load_snapshot(home, Path(chosen) if chosen else None, datetime.now(timezone.utc))
-        listed = {str(path) for path in discover_checkouts([home / "Documents"])}
-        if saved:
-            listed.add(saved)
-        return replace(snapshot, projects=tuple(sorted(listed, key=str.lower)))
+        # The folders Claude Code and Codex sessions ran in, most recent first. Then the Documents scan, for a project no
+        # session has used yet. Then the saved checkout. Each folder is listed once, in that order.
+        ordered = [
+            *(str(path) for path in session_checkouts(home / ".claude" / "projects", home / ".codex" / "sessions")),
+            *(str(path) for path in discover_checkouts([home / "Documents"])),
+            *([saved] if saved else []),
+        ]
+        return replace(snapshot, projects=tuple(dict.fromkeys(ordered)))
 
     return read
 
