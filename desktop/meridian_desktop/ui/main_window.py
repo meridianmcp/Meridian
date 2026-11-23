@@ -94,6 +94,8 @@ from meridian_desktop.ui.gpu_jobs_panel import GpuJobsPanel
 from meridian_desktop.ui.gpu_offers_panel import GpuOffersPanel
 from meridian_desktop.ui.home_tab import HomeDeps, HomeTab
 from meridian_desktop.ui.instructions_panel import InstructionsPanel
+from meridian_desktop.ui.config_panel import ConfigPanel
+from meridian_desktop.config_map import HookRow, hook_rows
 from meridian_desktop.ui.keys_tab import KeysTab
 from meridian_desktop.ui.projects_tab import ProjectsTab, default_sources
 from meridian_desktop.ui.restart_banner import RestartBanner
@@ -389,6 +391,30 @@ def _saved_instructions(store: SettingsStore) -> Callable[[str | None], Snapshot
     return read
 
 
+def _saved_hooks(store: SettingsStore) -> Callable[[], tuple[tuple[HookRow, ...], str]]:
+    """The hooks of the global settings file and of the Meridian checkout saved in Settings. Read on each show.
+
+    Only the hooks block of each file is read. The worker is not needed for files this small, so the read runs directly.
+    """
+
+    def read() -> tuple[tuple[HookRow, ...], str]:
+        rows: list[HookRow] = []
+        messages: list[str] = []
+        global_rows, global_message = hook_rows(Path.home() / ".claude" / "settings.json", "global")
+        rows.extend(global_rows)
+        if global_message:
+            messages.append(global_message)
+        saved = store.load().settings.core_checkout.strip()
+        if saved:
+            repo_rows, repo_message = hook_rows(Path(saved) / ".claude" / "settings.json", "repo")
+            rows.extend(repo_rows)
+            if repo_message:
+                messages.append(repo_message)
+        return tuple(rows), "\n".join(messages)
+
+    return read
+
+
 def _saved_tools_status(store: SettingsStore, probe: Callable[[str], str]) -> Callable[[], ToolsStatus]:
     """One tools read, through the core Python and checkout saved in Settings. Runs on the worker thread.
 
@@ -477,6 +503,8 @@ class MainWindow(QMainWindow):
         self._instructions_read = (
             instructions_snapshot if instructions_snapshot is not None else _saved_instructions(self._store)
         )
+        # The hooks read for the Hooks and settings view. It reads two small files, and nothing is written.
+        self._hooks_read = _saved_hooks(self._store)
         # Each tunnel check takes the next number. A result with an older number is dropped.
         self._tunnel_generation = 0
         # A plain token that identifies this window's checks. A result carries it, so the window keeps only its own.
@@ -598,10 +626,15 @@ class MainWindow(QMainWindow):
             elif name == "Instructions":
                 # The AI instruction files, read-only. Nothing is read on build. The first show and Refresh read them.
                 # The panel has its own heading, so the scroll area keeps its lower part reachable, as Tunnel does.
-                page = _scroll_page(
-                    InstructionsPanel(self._instructions_read, parent=self.tabs, backup_dir=default_backup_dir()),
-                    self.tabs,
+                # Two views of one page: the rule files, and the hooks and settings that stay read-only.
+                rules_tabs = QTabWidget(self.tabs)
+                rules_tabs.setObjectName("instructions-tabs")
+                rules_tabs.addTab(
+                    InstructionsPanel(self._instructions_read, parent=rules_tabs, backup_dir=default_backup_dir()),
+                    "Rules",
                 )
+                rules_tabs.addTab(ConfigPanel(self._hooks_read, parent=rules_tabs), "Hooks and settings")
+                page = _scroll_page(rules_tabs, self.tabs)
             elif name == "Keys":
                 # The RunPod card and one card per named key. Its RunPod probe runs when the tab is first shown.
                 page = KeysTab(self._store, self._secrets, parent=self.tabs)
