@@ -133,9 +133,10 @@ def reset_redis_client_cache() -> None:
     with the clean client cache. Existing callers of this fixture-style
     reset are unaffected — the additional state is purely new.
     """
-    global _redis_client, _redis_unavailable
+    global _redis_client, _redis_unavailable, _last_count_flush_monotonic
     _redis_client = None
     _redis_unavailable = False
+    _last_count_flush_monotonic = time.monotonic()
     _pending_command_counts.clear()
     _persisted_budget_cache.clear()
     _redis_diag_state.update({
@@ -370,6 +371,32 @@ async def flush_pending_redis_command_counts(db: Any) -> int:
         _persisted_budget_cache.pop(tenant_id, None)
         total += count
     return total
+
+
+# Flush cadence for the command counter. The keepalive tick is every 60 s, but a
+# tick should only reach the database when a window has elapsed or enough
+# commands are buffered. Shutdown and the overage check flush unconditionally.
+REDIS_COUNT_FLUSH_WINDOW_S = float(os.environ.get("MERIDIAN_REDIS_COUNT_FLUSH_S", "1800"))
+REDIS_COUNT_FLUSH_THRESHOLD = int(os.environ.get("MERIDIAN_REDIS_COUNT_FLUSH_THRESHOLD", "500"))
+_last_count_flush_monotonic = time.monotonic()
+
+
+async def maybe_flush_pending_redis_command_counts(db: Any) -> int:
+    """Flush buffered counts only when the window has elapsed or the buffer has
+    reached REDIS_COUNT_FLUSH_THRESHOLD. Otherwise return 0 with no database
+    work, so an idle process never wakes the database for this counter."""
+    global _last_count_flush_monotonic
+    pending = sum(_pending_command_counts.values())
+    if pending == 0:
+        return 0
+    now = time.monotonic()
+    window_elapsed = (now - _last_count_flush_monotonic) >= REDIS_COUNT_FLUSH_WINDOW_S
+    if not window_elapsed and pending < REDIS_COUNT_FLUSH_THRESHOLD:
+        return 0
+    flushed = await flush_pending_redis_command_counts(db)
+    if flushed:
+        _last_count_flush_monotonic = now
+    return flushed
 
 
 def _fire_admin_alert_background(tenant_id: str, used: int) -> None:

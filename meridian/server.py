@@ -430,11 +430,11 @@ async def _run_session_keepalive_loop(db, app=None) -> None:
             await asyncio.sleep(SESSION_KEEPALIVE_INTERVAL_S)
             await _keepalive_connected_sessions(db)
             await _keepalive_tunnel_sessions(app)
-            # Batched Redis command counter: write the buffered counts once per
-            # tick. A no-op (no DB work) when nothing is buffered.
+            # Batched Redis command counter: flush on the batch window or a
+            # buffered-count threshold, never on every tick. No DB work otherwise.
             try:
                 from . import redis_bridge as _redis_bridge  # noqa: PLC0415
-                await _redis_bridge.flush_pending_redis_command_counts(db)
+                await _redis_bridge.maybe_flush_pending_redis_command_counts(db)
             except Exception:  # noqa: BLE001 — a counter flush never breaks the loop
                 pass
             # 56cd8712 — release the semantic model if it has gone idle, so the
