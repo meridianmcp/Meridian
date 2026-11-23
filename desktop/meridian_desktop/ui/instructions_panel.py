@@ -17,17 +17,19 @@ from collections.abc import Callable
 from datetime import datetime
 
 from PySide6.QtCore import QRunnable, QThreadPool, Qt, Slot
-from PySide6.QtGui import QShowEvent
+from PySide6.QtGui import QBrush, QColor, QShowEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QSplitter,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -55,8 +57,11 @@ WAITING_TEXT = "Press Refresh to read the instruction files. Nothing is edited."
 CHECKING_TEXT = "Reading the instruction files. Nothing is edited."
 FAILED_TEXT = "The instruction files could not be read ({})."
 NO_CHECKOUT_TEXT = "No Meridian checkout is set in Settings, so only the global files are read."
-FILE_COLUMNS = ("File", "Checked in", "Size", "Flags", "Note")
+FILE_COLUMNS = ("File", "Checked in", "Size", "Flags")
 SECTION_COLUMNS = ("Lines", "Section", "Label", "Meridian", "Size", "Flags")
+# A light tint per label, so the labels tell apart at a glance. The text keeps the default colour.
+_TINTS = ("#dbeafe", "#dcfce7", "#fef3c7", "#fce7f3", "#ede9fe", "#e5e7eb", "#ffedd5")
+LABEL_TINT: dict[Label, str] = {label: _TINTS[index % len(_TINTS)] for index, label in enumerate(Label)}
 ALL_LABELS = "All labels"
 SAVED_PROJECT_TEXT = "Saved Meridian checkout (Settings)"
 CODEX_CAP_TEXT = "{kib:.1f} of 32 KiB read by Codex (estimate)"
@@ -122,10 +127,11 @@ class InstructionsPanel(QWidget):
         self._checkout.setWordWrap(True)
 
         legend_lines = [f"{LABEL_TEXT[label]}: {LABEL_GLOSS[label]}" for label in Label]
-        self._legend = make_selectable(QLabel("\n".join(legend_lines)))
+        self._legend = make_selectable(QLabel("\n".join(legend_lines), self))
         self._legend.setObjectName("instructions-legend")
         self._legend.setTextFormat(Qt.TextFormat.PlainText)
         self._legend.setWordWrap(True)
+        self._legend.hide()  # the legend is shown as the label filter's tooltip, so it is not laid out
 
         self._files = QTableWidget(0, len(FILE_COLUMNS))
         self._files.setObjectName("instructions-files")
@@ -134,7 +140,7 @@ class InstructionsPanel(QWidget):
         self._files.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._files.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._files.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self._files.horizontalHeader().setStretchLastSection(True)
+        _fit_columns(self._files)
         self._files.itemSelectionChanged.connect(self._on_file_selected)
         enable_table_copy(self._files)
 
@@ -143,6 +149,8 @@ class InstructionsPanel(QWidget):
         self._label_filter.addItem(ALL_LABELS, None)
         for label in Label:
             self._label_filter.addItem(LABEL_TEXT[label], label)
+        # The legend lives here, in the tooltip, so it takes no room in the tab.
+        self._label_filter.setToolTip("\n".join(legend_lines))
         self._label_filter.currentIndexChanged.connect(lambda _index: self._fill_sections())
 
         self._meridian_only = QCheckBox("Meridian-related only")
@@ -165,7 +173,7 @@ class InstructionsPanel(QWidget):
         self._sections.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._sections.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._sections.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self._sections.horizontalHeader().setStretchLastSection(True)
+        _fit_columns(self._sections)
         self._sections.itemSelectionChanged.connect(self._on_section_selected)
         enable_table_copy(self._sections)
 
@@ -208,18 +216,26 @@ class InstructionsPanel(QWidget):
         filters.addWidget(self._flagged_only)
         filters.addWidget(self._search, 1)
 
+        # The lower half is four panes you can drag to resize. Files and sections take the most room.
+        flags_pane = QWidget()
+        flags_column = QVBoxLayout(flags_pane)
+        flags_column.setContentsMargins(0, 0, 0, 0)
+        flags_column.addWidget(self._flags_heading)
+        flags_column.addWidget(self._flags)
+        panes = QSplitter(Qt.Orientation.Vertical)
+        panes.setObjectName("instructions-panes")
+        for pane in (self._files, self._sections, self._detail, flags_pane):
+            panes.addWidget(pane)
+        for index, stretch in enumerate((3, 4, 3, 1)):
+            panes.setStretchFactor(index, stretch)
+
         layout = QVBoxLayout(self)
         layout.addLayout(top)
         layout.addWidget(intro)
         layout.addWidget(self._checkout)
-        layout.addWidget(self._legend)
-        layout.addWidget(self._files)
         layout.addWidget(self._codex)
         layout.addLayout(filters)
-        layout.addWidget(self._sections)
-        layout.addWidget(self._detail)
-        layout.addWidget(self._flags_heading)
-        layout.addWidget(self._flags)
+        layout.addWidget(panes, 1)
         layout.addWidget(self._status)
 
         shared_delivery().delivered.connect(self._on_delivered)
@@ -312,12 +328,14 @@ class InstructionsPanel(QWidget):
             cells = (
                 file.name,
                 "Yes" if file.checked_in else "No (not in git)",
-                _size_text(file.size_bytes) if file.present else "",
+                _size_text(file.size_bytes) if file.present else "not found",
                 str(flag_count) if flag_count else "",
-                file.note if file.note else ("" if file.present else "not found"),
             )
             for column, text in enumerate(cells):
-                self._files.setItem(row, column, QTableWidgetItem(text))
+                item = QTableWidgetItem(text)
+                if column == 0 and file.note:
+                    item.setToolTip(file.note)
+                self._files.setItem(row, column, item)
             if file.name == previous:
                 target_row = index
         self._files.blockSignals(False)
@@ -399,6 +417,8 @@ class InstructionsPanel(QWidget):
             for column, text in enumerate(cells):
                 item = QTableWidgetItem(text)
                 item.setToolTip(section.reason)
+                if column == 2:
+                    item.setBackground(QBrush(QColor(LABEL_TINT[section.label])))
                 self._sections.setItem(row, column, item)
         self._sections.blockSignals(False)
         self._sections.clearSelection()
@@ -434,6 +454,13 @@ class InstructionsPanel(QWidget):
         if not self._read_once:
             self._read_once = True
             self.refresh()
+
+
+def _fit_columns(table: QTableWidget) -> None:
+    """Each column is as wide as its longest cell, so nothing is cut off. The table scrolls sideways when it must."""
+    header = table.horizontalHeader()
+    header.setStretchLastSection(False)
+    header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
 
 
 def _size_text(size: int) -> str:

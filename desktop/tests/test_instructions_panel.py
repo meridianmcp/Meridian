@@ -105,7 +105,7 @@ def test_missing_global_codex_file_is_shown_as_not_found(qtbot, tmp_path: Path) 
     panel = _shown(qtbot, _provider(_snapshot(tmp_path)))
     files = _table(panel, "instructions-files")
     row = _cells(files, 0).index("~/.codex/AGENTS.md")
-    assert files.item(row, 4).text() == "not found"
+    assert files.item(row, 2).text() == "not found"
 
 
 def test_sections_table_has_its_columns_and_selecting_a_file_fills_it(qtbot, tmp_path: Path) -> None:
