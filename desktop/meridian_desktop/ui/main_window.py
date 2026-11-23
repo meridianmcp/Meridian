@@ -52,6 +52,7 @@ restarts anything.
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -77,7 +78,7 @@ from meridian_desktop.hosted_client import Transport
 from meridian_desktop.restart_check import RestartWatch
 from meridian_desktop.runner_client import RunnerClient, RunnerResult
 from meridian_desktop.secret_store import RUNPOD_ACCOUNT, RUNPOD_SERVICE, KeyringSecretStore, SecretStore
-from meridian_desktop.instruction_sources import Snapshot, load_snapshot
+from meridian_desktop.instruction_sources import Snapshot, discover_checkouts, load_snapshot
 from meridian_desktop.settings_store import HOSTED_MODE, SettingsStore, SettingsUnreadable
 from meridian_desktop.tools_status import ToolsStatus, read_tools_status
 from meridian_desktop.tunnel_status import BAR_CHECKING_TEXT, DEPENDENCY_TEXT, bar_texts, read_tunnel_status
@@ -357,15 +358,23 @@ def _saved_projects(store: SettingsStore, sources: DataSources) -> Callable[[], 
     return read
 
 
-def _saved_instructions(store: SettingsStore) -> Callable[[], Snapshot]:
-    """The instruction files read now: the global files, plus the Meridian checkout saved in Settings when one is set.
+def _saved_instructions(store: SettingsStore) -> Callable[[str | None], Snapshot]:
+    """The instruction files read now, for the project the panel picked.
 
-    Runs on the worker thread at each read. It holds the store, not the window.
+    ``checkout`` is the picked project's folder. None means the Meridian checkout saved in Settings. Each read also lists
+    the checkouts found under the Documents folder, plus the saved one, for the project picker. Runs on the worker thread.
+    It holds the store, not the window.
     """
 
-    def read() -> Snapshot:
-        checkout = store.load().settings.core_checkout.strip()
-        return load_snapshot(Path.home(), Path(checkout) if checkout else None, datetime.now(timezone.utc))
+    def read(checkout: str | None = None) -> Snapshot:
+        saved = store.load().settings.core_checkout.strip()
+        chosen = (checkout or saved).strip()
+        home = Path.home()
+        snapshot = load_snapshot(home, Path(chosen) if chosen else None, datetime.now(timezone.utc))
+        listed = {str(path) for path in discover_checkouts([home / "Documents"])}
+        if saved:
+            listed.add(saved)
+        return replace(snapshot, projects=tuple(sorted(listed, key=str.lower)))
 
     return read
 
@@ -424,7 +433,7 @@ class MainWindow(QMainWindow):
         record_apps_entry: updater.AppsEntryWriter | None = None,
         connection_transport: Transport | None = None,
         restart_watch: RestartWatch | None = None,
-        instructions_snapshot: Callable[[], Snapshot] | None = None,
+        instructions_snapshot: Callable[[str | None], Snapshot] | None = None,
     ) -> None:
         super().__init__()
         self._store = settings_store if settings_store is not None else SettingsStore()
