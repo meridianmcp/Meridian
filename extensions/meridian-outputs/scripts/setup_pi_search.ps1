@@ -7,11 +7,14 @@
       - pixi, from the official installer
       - a Python 3.12 pixi env with the outputs extension's locked dependencies
       - a copy of the outputs extension in ~/meridian-outputs
-      - a Serena 2.1.0 pixi env with uv
-      - codebase-memory-mcp 0.11.0, linux-arm64, checked against its SHA-256 pin
+      - a Serena pixi env with uv (version pinned in scripts/pi_setup/pins.env)
+      - codebase-memory-mcp, linux-arm64, checked against its SHA-256 pin in pins.env
       - a copy of this repository's working tree in ~/meridian-code-src
       - the outputs registry (~/outputs_roots.json) with a meridian-code root
       - optionally, the codebase-memory index of that copy (several minutes)
+
+    The Pi-side steps live in scripts/pi_setup/ and are shared with setup_pi_search.sh,
+    so the two launchers cannot drift apart.
 
     PC side: user-scope Claude Code entries <prefix>-outputs, <prefix>-serena and
     <prefix>-codebase-memory. Each one launches: ssh <alias> '<remote command>'.
@@ -58,13 +61,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $ExtDir = Split-Path -Parent $PSScriptRoot
 $RepoDir = Split-Path -Parent (Split-Path -Parent $ExtDir)
+$PiSetupDir = Join-Path $PSScriptRoot 'pi_setup'
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-
-# Pinned codebase-memory-mcp release: same tag and digest as meridian/tunnel_client.py.
-$CbmTag = 'v0.11.0'
-$CbmUrl = 'https://github.com/DeusData/codebase-memory-mcp/releases/download/v0.11.0/codebase-memory-mcp-linux-arm64-portable.tar.gz'
-$CbmSha256 = 'd62eeb224d5ee3eba3070938ec62cf1033f10b041ec1c4b2fb67f7aef390cc7b'
-$SerenaVersion = '2.1.0'
 
 # Use the Windows binaries when they exist. Other tools on PATH (for example Git's GNU tar)
 # read a drive letter such as C: as a remote host, which breaks local paths.
@@ -80,6 +78,24 @@ $SshExe = Resolve-Tool 'ssh' 'System32\OpenSSH\ssh.exe'
 function Write-Step([string]$Text) {
     Write-Host ''
     Write-Host "== $Text"
+}
+
+function Read-PiFile([string]$Name) {
+    # Reads a shared file from scripts/pi_setup, with LF line endings.
+    $path = Join-Path $PiSetupDir $Name
+    if (-not (Test-Path $path)) { throw "missing shared file: $path" }
+    return ((Get-Content -Raw -Encoding UTF8 $path) -replace "`r`n", "`n")
+}
+
+function Get-PinsHeader {
+    # Turns pins.env (KEY=VALUE lines) into shell assignments placed in front of the Pi scripts.
+    $lines = @()
+    foreach ($line in ((Read-PiFile 'pins.env') -split "`n")) {
+        if ($line -match '^\s*([A-Z_]+)=(.*)$') {
+            $lines += ($Matches[1] + "='" + $Matches[2] + "'")
+        }
+    }
+    return (($lines -join "`n") + "`n")
 }
 
 function Invoke-Native {
@@ -153,136 +169,10 @@ echo "copied to $DEST: $(find "$HOME/$DEST" -type f | wc -l) files"
     }
 }
 
-function Get-ToolsScript {
-    return "CBM_TAG='$CbmTag'`nCBM_URL='$CbmUrl'`nCBM_SHA256='$CbmSha256'`nSERENA_VERSION='$SerenaVersion'`n" + @'
-set -eu
-set -o pipefail
-export PIXI_NO_TELEMETRY=1
-step() { printf '== %s\n' "$1"; }
-case "$(uname -m)" in
-  aarch64) plat=linux-aarch64 ;;
-  *) echo "this script supports aarch64 only: the pinned codebase-memory build is arm64"; exit 3 ;;
-esac
-PIXI="$HOME/.pixi/bin/pixi"
-PY_ENV="$HOME/meridian-outputs-py312"
-SER_ENV="$HOME/serena-py312"
-
-make_env() {
-  mkdir -p "$1"
-  cd "$1"
-  if [ ! -f pixi.toml ]; then
-    "$PIXI" init --channel conda-forge --platform "$plat" >/dev/null 2>&1
-  fi
-  "$PIXI" add "python==3.12.*" pip >/dev/null 2>&1
-}
-
-step "pixi"
-if [ ! -x "$PIXI" ]; then
-  curl -fsSL https://pixi.sh/install.sh | bash >/dev/null 2>&1
-fi
-echo "pixi: $("$PIXI" --version)"
-
-step "Python 3.12 env for the outputs extension"
-if [ ! -x "$PY_ENV/.pixi/envs/default/bin/python" ]; then
-  make_env "$PY_ENV"
-fi
-echo "python: $("$PY_ENV/.pixi/envs/default/bin/python" --version)"
-
-step "Serena $SERENA_VERSION env (with uv)"
-if [ ! -x "$SER_ENV/.pixi/envs/default/bin/serena" ]; then
-  make_env "$SER_ENV"
-  cd "$SER_ENV"
-  "$PIXI" run pip install -q "serena-agent==$SERENA_VERSION" uv
-fi
-echo "serena: $("$SER_ENV/.pixi/envs/default/bin/serena" --version 2>/dev/null | head -1)"
-
-step "codebase-memory-mcp $CBM_TAG (pinned, SHA-256 checked)"
-CBM="$HOME/cbm/x/codebase-memory-mcp"
-if [ ! -x "$CBM" ]; then
-  mkdir -p "$HOME/cbm"
-  cd "$HOME/cbm"
-  curl -fsSL -o cbm.tar.gz "$CBM_URL"
-  echo "$CBM_SHA256  cbm.tar.gz" | sha256sum -c -
-  rm -rf x && mkdir x
-  tar -xzf cbm.tar.gz -C x
-  chmod +x "$CBM"
-fi
-echo "codebase-memory: $("$CBM" --version </dev/null 2>&1 | head -1)"
-'@
-}
-
-function Get-DepsScript {
-    return @'
-set -eu
-export PIXI_NO_TELEMETRY=1
-PIXI="$HOME/.pixi/bin/pixi"
-step() { printf '== %s\n' "$1"; }
-
-step "outputs extension dependencies (locked)"
-cd "$HOME/meridian-outputs-py312"
-"$PIXI" run pip install -q -r "$HOME/meridian-outputs/requirements-lock.txt" pytest
-echo "dependencies installed"
-'@
-}
-
-function Get-RegistryScript {
-    return @'
-set -eu
-step() { printf '== %s\n' "$1"; }
-
-step "outputs registry (meridian-code root)"
-python3 - <<'PY'
-import json, os
-path = os.path.expanduser("~/outputs_roots.json")
-roots = json.load(open(path)) if os.path.exists(path) else {}
-roots["meridian-code"] = os.path.expanduser("~/meridian-code-src")
-json.dump(roots, open(path, "w"), indent=2)
-print("registry roots:", ", ".join(sorted(roots)))
-PY
-'@
-}
-
-function Get-IndexScript {
-    return @'
-set -eu
-step() { printf '== %s\n' "$1"; }
-
-step "codebase-memory index of the repository copy (several minutes)"
-python3 - <<'PY'
-import json, os, subprocess
-binary = os.path.expanduser("~/cbm/x/codebase-memory-mcp")
-repo = os.path.expanduser("~/meridian-code-src")
-proc = subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                        stderr=subprocess.DEVNULL, text=True)
-
-def send(message):
-    proc.stdin.write(json.dumps(message) + "\n")
-    proc.stdin.flush()
-
-send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-    "protocolVersion": "2024-11-05", "capabilities": {},
-    "clientInfo": {"name": "setup", "version": "0.1"}}})
-send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-send({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-    "name": "index_repository", "arguments": {"repo_path": repo}}})
-for line in proc.stdout:
-    try:
-        message = json.loads(line)
-    except ValueError:
-        continue
-    if message.get("id") == 2:
-        text = "".join(part.get("text", "") for part in message.get("result", {}).get("content", []))
-        try:
-            status = json.loads(text).get("status", "unknown")
-        except ValueError:
-            status = "unparsed"
-        print("index status:", status)
-        break
-proc.stdin.close()
-proc.wait(timeout=120)
-PY
-'@
-}
+function Get-ToolsScript { return (Get-PinsHeader) + (Read-PiFile 'tools.sh') }
+function Get-DepsScript { return (Read-PiFile 'deps.sh') }
+function Get-RegistryScript { return (Read-PiFile 'registry.sh') }
+function Get-IndexScript { return (Read-PiFile 'index.sh') }
 
 function Register-PcEntries {
     Write-Step "Claude Code entries on this PC (user scope)"

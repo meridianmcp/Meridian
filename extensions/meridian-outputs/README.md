@@ -27,16 +27,23 @@ Or add to your MCP client config:
 
 ### Running it on a Raspberry Pi over SSH
 
-`scripts/setup_pi_search.ps1` sets up the search server on a Pi and registers it in Claude Code on this PC. It needs an ssh alias for the Pi that logs in with a key (for example `meridian-pi` in `~/.ssh/config`). The script re-checks each step, so it is safe to run again.
+Two launchers run the same steps. `scripts/setup_pi_search.ps1` is for Windows PowerShell. `scripts/setup_pi_search.sh` is for Linux, macOS and WSL (Ubuntu). Both share the Pi-side steps in `scripts/pi_setup/`. Each one sets up the search server on a Pi and registers it in Claude Code on this machine. They need an ssh alias for the Pi that logs in with a key (for example `meridian-pi` in `~/.ssh/config`). Each step re-checks itself, so it is safe to run again.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup_pi_search.ps1 -DryRun
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup_pi_search.ps1
 ```
 
-Switches: `-HostAlias` (default `meridian-pi`), `-NamePrefix` (default `pi`), `-SkipCodeIndex` (the codebase-memory index takes several minutes), `-SkipPcRegistration`, `-SyncOnly` (refresh the copies after a change).
+```bash
+bash scripts/setup_pi_search.sh --dry-run
+bash scripts/setup_pi_search.sh
+```
 
-The script is tested on a Pi that already has everything in place. A fresh Pi has not been run through it end to end.
+PowerShell switches: `-HostAlias` (default `meridian-pi`), `-NamePrefix` (default `pi`), `-SkipCodeIndex` (the codebase-memory index takes several minutes), `-SkipPcRegistration`, `-SyncOnly` (refresh the copies after a change). The bash launcher takes the same options as `--host-alias`, `--name-prefix`, `--skip-code-index`, `--skip-pc-registration` and `--sync-only`.
+
+On WSL, the Linux `ssh` often has no entry or key for the Pi. The bash launcher then uses the Windows OpenSSH client (`/mnt/c/Windows/System32/OpenSSH/ssh.exe`), which reads the Windows `~/.ssh`. Entries registered from WSL launch that client by its Windows path. Set `SSH_BIN` to choose another client.
+
+The scripts are tested on a Pi that already has everything in place, and the WSL launcher is tested through the Windows client. A fresh Pi has not been run through either launcher end to end.
 
 ## Tools
 
