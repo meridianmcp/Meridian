@@ -85,6 +85,7 @@ from . import (
     derived_cache,
     file_inspector,
     fingerprint,
+    log_format,
     outputs_local,
     provenance,
     provenance_status,
@@ -324,6 +325,35 @@ def search_code_registered(root: str, query: str, limit: int = 10) -> dict[str, 
     except code_search.CodeSearchError as exc:
         return {"error": str(exc), "root": root, "hits": []}
     result["root"] = root
+    return result
+
+
+@mcp.tool()
+def inspect_log_registered(root: str, path: str, max_records: int = 20) -> dict[str, Any]:
+    """Detect the format of a log or other line-oriented text file under a registered root,
+    and report how much of it parses into records.
+
+    Each record has a timestamp (normalised to ISO 8601 when it can be), a level,
+    a logger and thread when the line shows them, a message, ``key=value`` fields,
+    and a count of continuation lines (for example stack-trace lines). The raw
+    lines are kept. Files with no timestamps are read as plain text, one record per
+    line. ``path`` is relative to the root and must stay inside it. The response
+    holds ``detection`` (the chosen format), ``coverage`` (counts over the whole file),
+    and up to ``max_records`` sample records. The rules are in ``log_format.py``.
+    """
+    try:
+        base = roots.resolve_root(root)
+    except roots.RootError as exc:
+        return {"error": str(exc), "root": root}
+    base_real = os.path.realpath(base)
+    target = os.path.realpath(os.path.join(base_real, path))
+    if not (target == base_real or target.startswith(base_real + os.sep)):
+        return {"error": "path must stay inside the registered root", "root": root, "path": path}
+    if not os.path.isfile(target):
+        return {"error": f"not a file: {path}", "root": root, "path": path}
+    result = log_format.inspect_file(target, max_records=max(0, min(int(max_records), 200)))
+    result["root"] = root
+    result["path"] = path
     return result
 
 
