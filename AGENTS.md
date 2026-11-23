@@ -134,7 +134,8 @@ Usage: docs/agents/research-watchlists.md.
    items injected mid-run. Pick those up at the item boundary.
 4. **Log:** `log_task(session_id, project_id, description)` after meaningful work.
 5. **Decisions:** `pin_decision(...)` for architectural / irreversible choices.
-6. **End:** call `generate_handoff` before ending the session.
+6. **Docs:** before you finish a change, run `python scripts/doc_check.py --base dev`, then read and update only the docs it lists.
+7. **End:** call `generate_handoff` before ending the session.
 
 ### Handoffs — call the tool, don't write markdown
 When a user asks for a handoff, **ALWAYS call `generate_handoff()` first** — it is the

@@ -1,5 +1,7 @@
 # Meridian guard: enforced Claude Code hooks (55d48d69)
 
+Covers: meridian/guard_core.py, .claude/hooks/meridian_guard*, .claude/settings.json, tests/fixtures/guard_cases.json
+
 > Moved out of AGENTS.md to keep the shared file under the Codex 32 KiB instruction cap. The text below is unchanged. AGENTS.md keeps a summary and points here.
 
 ## Meridian guard — enforced Claude Code hooks (55d48d69)

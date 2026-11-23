@@ -1,5 +1,7 @@
 # First-time executor install: the /goal skill (issue #9)
 
+Covers: .claude/skills/goal/SKILL.md, AGENTS.md
+
 > Moved out of AGENTS.md to keep the shared file under the Codex 32 KiB instruction cap. The text below is unchanged. AGENTS.md keeps a summary and points here.
 
 ### First-time executor install: register the /goal skill (GitHub issue #9)

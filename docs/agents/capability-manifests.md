@@ -1,5 +1,7 @@
 # Capability manifests and fallback contracts (649e095f, v0.2.5)
 
+Covers: meridian/capability_manifest.py
+
 > Moved out of AGENTS.md to keep the shared file under the Codex 32 KiB instruction cap. The text below is unchanged. AGENTS.md keeps a summary and points here.
 
 ## Capability manifests & fallback contracts (649e095f, v0.2.5)

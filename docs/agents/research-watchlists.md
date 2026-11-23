@@ -1,5 +1,7 @@
 # Research watchlists (b924fd7c)
 
+Covers: meridian/mcp/handlers/research_watchlist.py
+
 > Moved out of AGENTS.md to keep the shared file under the Codex 32 KiB instruction cap. The text below is unchanged. AGENTS.md keeps a summary and points here.
 
 ### Research watchlists — recurring checks (b924fd7c)
