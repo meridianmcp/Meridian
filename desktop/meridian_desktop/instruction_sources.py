@@ -18,10 +18,12 @@ value that looks like a secret is shown redacted.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from pathlib import Path
@@ -165,6 +167,14 @@ class InstructionFile:
     note: str
     sections: tuple[Section, ...]
     flags: tuple[Flag, ...]
+    # Which tool loads this file, and when: the load map's answer. Empty when the file is not one that loads.
+    loaded_by: str = ""
+    # True when the file is present and readable, so the Instructions tab may open it for editing.
+    editable: bool = False
+
+
+class RuleFileRefused(Exception):
+    """A read or save was refused. The message says why, and never shows the file's text."""
 
 
 @dataclass(frozen=True)
@@ -210,7 +220,7 @@ class _Span:
 
 def load_snapshot(home: Path, checkout: Path | None, now: datetime) -> Snapshot:
     """Read the allowlisted instruction files and label them. ``now`` must be timezone-aware (UTC)."""
-    files = tuple(_load_file(target, checkout, now) for target in _targets(home, checkout))
+    files = _with_load_map(tuple(_load_file(target, checkout, now) for target in _targets(home, checkout)), checkout)
     codex_bytes = sum(f.size_bytes for f in files if f.name in (CODEX_GLOBAL_NAME, REPO_AGENTS_NAME))
     flags: list[Flag] = []
     if codex_bytes > CODEX_CAP_BYTES:
@@ -235,6 +245,120 @@ def load_snapshot(home: Path, checkout: Path | None, now: datetime) -> Snapshot:
         codex_cap=CODEX_CAP_BYTES,
         flags=tuple(flags),
     )
+
+
+# ----------------------------------------------------------------------------- load map and editing
+
+
+def _path_key(location: str) -> str:
+    return os.path.normcase(os.path.abspath(location))
+
+
+def _with_load_map(files: tuple[InstructionFile, ...], checkout: Path | None) -> tuple[InstructionFile, ...]:
+    """Fill in each file's loaded_by and editable. A file is editable when it is present and read cleanly."""
+    imported = _imported_paths(files, checkout)
+    out: list[InstructionFile] = []
+    for file in files:
+        out.append(
+            replace(
+                file,
+                loaded_by=_loaded_by(file, _path_key(file.location) in imported, checkout is not None),
+                editable=file.present and not file.note,
+            )
+        )
+    return tuple(out)
+
+
+def _imported_paths(files: tuple[InstructionFile, ...], checkout: Path | None) -> set[str]:
+    """The files the repository CLAUDE.md imports with an @path line. Imports inside code fences are not seen here."""
+    if checkout is None:
+        return set()
+    repo = next((f for f in files if f.location == str(checkout / "CLAUDE.md")), None)
+    if repo is None:
+        return set()
+    found: set[str] = set()
+    for section in repo.sections:
+        for line in section.body.splitlines():
+            stripped = line.strip()
+            if _IMPORT_LINE.match(stripped):
+                found.add(_path_key(str(checkout / stripped[1:])))
+    return found
+
+
+def _loaded_by(file: InstructionFile, imported: bool, has_checkout: bool) -> str:
+    if file.name == "~/.claude/CLAUDE.md":
+        return "Claude: every session, in every project"
+    if file.name == CODEX_GLOBAL_NAME:
+        return "Codex: every session, in every project"
+    if not has_checkout:
+        return ""
+    if file.name == "CLAUDE.md":
+        return "Claude: every session in this project"
+    if file.name == "CLAUDE.local.md":
+        return "Claude: every session in this project (private, not in git)"
+    if file.name == REPO_AGENTS_NAME:
+        suffix = "; Claude too, through the @AGENTS.md import in CLAUDE.md" if imported else ""
+        return f"Codex: every session in this project{suffix}"
+    if file.name.startswith("docs/agents/"):
+        if imported:
+            return "Claude: every session, through an @import in CLAUDE.md"
+        return "On demand: read only when a rule points to it"
+    return ""
+
+
+def _check_editable(location: str, editable: tuple[str, ...]) -> Path:
+    """The path, when the snapshot lists it as editable and it is a plain file. Anything else is refused."""
+    if location not in editable:
+        raise RuleFileRefused("This file is not one the Instructions tab edits.")
+    path = Path(location)
+    if path.is_symlink() or not path.is_file():
+        raise RuleFileRefused("This file is a link or is not a plain file, so it was not opened.")
+    return path
+
+
+def read_rule_file(location: str, editable: tuple[str, ...]) -> str:
+    """The text of one editable rule file, as UTF-8 with its line endings left as they are."""
+    path = _check_editable(location, editable)
+    try:
+        if path.stat().st_size > MAX_BYTES:
+            raise RuleFileRefused("This file is over 256 KiB, so it was not opened.")
+        return path.read_bytes().decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise RuleFileRefused("This file is not valid UTF-8 text, so it was not opened.") from exc
+    except OSError as exc:
+        raise RuleFileRefused("This file could not be read right now.") from exc
+
+
+def default_backup_dir() -> Path:
+    """Where saves keep the old text: a folder under the user's local application data, outside every checkout."""
+    base = os.environ.get("LOCALAPPDATA")
+    root = Path(base) if base else Path.home() / "AppData" / "Local"
+    return root / "meridian" / "rule-backups"
+
+
+def write_rule_file(location: str, text: str, editable: tuple[str, ...], backup_dir: Path, now: datetime) -> Path:
+    """Save new text to one editable rule file.
+
+    The old bytes are copied to ``backup_dir`` first. The new bytes go to a temporary file beside the original, and then
+    replace it in one step, so a failed save leaves the original as it was. Returns the backup path.
+    """
+    path = _check_editable(location, editable)
+    encoded = text.encode("utf-8")
+    if len(encoded) > MAX_BYTES:
+        raise RuleFileRefused("The new text is over 256 KiB, so nothing was saved.")
+    temp = path.with_name(path.name + ".meridian-tmp")
+    try:
+        old = path.read_bytes()
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        key = hashlib.sha256(location.encode("utf-8")).hexdigest()[:10]
+        backup = backup_dir / f"{key}-{path.name}-{now.strftime('%Y%m%dT%H%M%SZ')}.bak"
+        backup.write_bytes(old)
+        temp.write_bytes(encoded)
+        os.replace(temp, path)
+    except OSError as exc:
+        temp.unlink(missing_ok=True)
+        raise RuleFileRefused("The file could not be saved, so the original was left as it was.") from exc
+    return backup
 
 
 # ----------------------------------------------------------------------------- discovery

@@ -78,7 +78,13 @@ from meridian_desktop.hosted_client import Transport
 from meridian_desktop.restart_check import RestartWatch
 from meridian_desktop.runner_client import RunnerClient, RunnerResult
 from meridian_desktop.secret_store import RUNPOD_ACCOUNT, RUNPOD_SERVICE, KeyringSecretStore, SecretStore
-from meridian_desktop.instruction_sources import Snapshot, discover_checkouts, load_snapshot, session_checkouts
+from meridian_desktop.instruction_sources import (
+    Snapshot,
+    default_backup_dir,
+    discover_checkouts,
+    load_snapshot,
+    session_checkouts,
+)
 from meridian_desktop.settings_store import HOSTED_MODE, SettingsStore, SettingsUnreadable
 from meridian_desktop.tools_status import ToolsStatus, read_tools_status
 from meridian_desktop.tunnel_status import BAR_CHECKING_TEXT, DEPENDENCY_TEXT, bar_texts, read_tunnel_status
@@ -613,7 +619,10 @@ class MainWindow(QMainWindow):
             elif name == "Instructions":
                 # The AI instruction files, read-only. Nothing is read on build. The first show and Refresh read them.
                 # The panel has its own heading, so the scroll area keeps its lower part reachable, as Tunnel does.
-                page = _scroll_page(InstructionsPanel(self._instructions_read, parent=self.tabs), self.tabs)
+                page = _scroll_page(
+                    InstructionsPanel(self._instructions_read, parent=self.tabs, backup_dir=default_backup_dir()),
+                    self.tabs,
+                )
             elif name == "Keys":
                 # The RunPod card and one card per named key. Its RunPod probe runs when the tab is first shown.
                 page = KeysTab(self._store, self._secrets, parent=self.tabs)
