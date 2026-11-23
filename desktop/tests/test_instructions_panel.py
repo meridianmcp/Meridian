@@ -52,10 +52,12 @@ def _snapshot(tmp_path: Path, *, with_checkout: bool = True) -> Snapshot:
     return load_snapshot(home, checkout, NOW)
 
 
-def _provider(snapshot: Snapshot, calls: list[int] | None = None):
-    def read() -> Snapshot:
+def _provider(snapshot: Snapshot, calls: list | None = None):
+    """A fake reader. It records each call's checkout argument, so a test can see which project was asked for."""
+
+    def read(checkout: str | None = None) -> Snapshot:
         if calls is not None:
-            calls.append(1)
+            calls.append(checkout)
         return snapshot
 
     return read
@@ -266,7 +268,7 @@ def test_a_failing_provider_shows_the_class_name_only(qtbot) -> None:
     class SecretPathError(Exception):
         pass
 
-    def broken() -> Snapshot:
+    def broken(checkout: str | None = None) -> Snapshot:
         raise SecretPathError("C:/secret/path")
 
     panel = InstructionsPanel(broken)
