@@ -1,5 +1,7 @@
 # Handoff-provenance receipts (1b7eb437, warn-only)
 
+Covers: meridian/handoff_receipt.py
+
 > Moved out of AGENTS.md to keep the shared file under the Codex 32 KiB instruction cap. The text below is unchanged. AGENTS.md keeps a summary and points here.
 
 ### Handoff-provenance receipts at claim time — WARN-ONLY (1b7eb437, follow-up to 833649f1)

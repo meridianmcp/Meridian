@@ -1,5 +1,7 @@
 # Handoff delivery and trust (5efe254b)
 
+Covers: meridian/handoff.py, meridian/routes/handoff.py
+
 > Moved out of AGENTS.md to keep the shared file under the Codex 32 KiB instruction cap. The text below is unchanged. AGENTS.md keeps a summary and points here.
 
 ### Handoff delivery & trust (5efe254b)

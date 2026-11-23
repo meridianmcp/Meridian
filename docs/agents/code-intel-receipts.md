@@ -1,5 +1,7 @@
 # Prospecting receipts (a8c0f3b7)
 
+Covers: meridian/code_intel_receipt.py, .claude/hooks/code_intel_guard.*
+
 > Moved out of AGENTS.md to keep the shared file under the Codex 32 KiB instruction cap. The text below is unchanged. AGENTS.md keeps a summary and points here.
 
 ### Prospecting receipts — auditable, not just advisory (a8c0f3b7)
