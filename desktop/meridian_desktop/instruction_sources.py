@@ -3,9 +3,10 @@
 This is the pure model behind the Instructions tab. It has no Qt import, so the tests run without a window. The tab shows
 what ``load_snapshot`` returns and writes nothing.
 
-What is read is an exact list, never a search. The list is the two global rules files under the home folder and, when a
-Meridian checkout is set, the checkout's CLAUDE.md, CLAUDE.local.md, AGENTS.md and the *.md files in docs/agents. Nothing
-else is opened: meridian.toml, the keys backup, .env and any other file are not on the list.
+What is read is an exact list. The list is the two global rules files under the home folder and, when a checkout is
+chosen, that checkout's CLAUDE.md, CLAUDE.local.md, AGENTS.md and the *.md files in docs/agents. Nothing else is opened:
+meridian.toml, the keys backup, .env and any other file are not on the list. To find which folders are checkouts,
+``discover_checkouts`` looks at folder and file names only and opens no file's text.
 
 Each section gets two answers, kept apart on purpose:
 - a label that says who writes it (your rule, Meridian, another tool, a project rule, reference text, or not sure);
@@ -18,6 +19,7 @@ value that looks like a secret is shown redacted.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
@@ -164,13 +166,17 @@ class InstructionFile:
 
 @dataclass(frozen=True)
 class Snapshot:
-    """Everything the tab shows for one read. ``checkout`` is the folder whose project files were read, or None."""
+    """Everything the tab shows for one read. ``checkout`` is the folder whose project files were read, or None.
+
+    ``projects`` lists the checkouts found on this PC, for the project picker. It is empty when none were looked for.
+    """
 
     checkout: str | None
     files: tuple[InstructionFile, ...]
     codex_bytes: int
     codex_cap: int
     flags: tuple[Flag, ...]
+    projects: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -226,6 +232,65 @@ def load_snapshot(home: Path, checkout: Path | None, now: datetime) -> Snapshot:
         codex_cap=CODEX_CAP_BYTES,
         flags=tuple(flags),
     )
+
+
+# ----------------------------------------------------------------------------- discovery
+
+PROJECT_RULE_NAMES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md")
+# Folders that are dependencies, caches, or copies of a checkout. Skipping them keeps the list to one entry per project.
+SKIP_DIR_NAMES = frozenset(
+    {".git", ".codex", "worktrees", "node_modules", ".pixi", ".venv", "venv", "__pycache__", ".cache"}
+)
+DISCOVER_MAX_DEPTH = 4
+DISCOVER_LIMIT = 60
+
+
+def discover_checkouts(
+    roots: Iterable[Path], *, max_depth: int = DISCOVER_MAX_DEPTH, limit: int = DISCOVER_LIMIT
+) -> tuple[Path, ...]:
+    """Folders under ``roots`` that are git checkouts with a project rules file, sorted by path.
+
+    Only names are looked at: a folder counts when it has a .git entry and one of PROJECT_RULE_NAMES or a docs/agents
+    folder. No file's text is opened. Links are not followed, and the folders in SKIP_DIR_NAMES are not searched.
+    """
+    found: dict[str, Path] = {}
+    seen: set[str] = set()
+    stack: list[tuple[Path, int]] = [(Path(root), 0) for root in roots]
+    while stack and len(found) < limit:
+        folder, depth = stack.pop()
+        try:
+            if folder.is_symlink() or not folder.is_dir():
+                continue
+            key = str(folder.resolve())
+        except OSError:
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        if _is_checkout(folder):
+            found[key] = folder
+        if depth >= max_depth:
+            continue
+        try:
+            children = sorted(folder.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            if child.name in SKIP_DIR_NAMES:
+                continue
+            stack.append((child, depth + 1))
+    return tuple(sorted(found.values(), key=lambda path: str(path).lower()))
+
+
+def _is_checkout(folder: Path) -> bool:
+    try:
+        if not (folder / ".git").exists():
+            return False
+        if any((folder / name).is_file() for name in PROJECT_RULE_NAMES):
+            return True
+        return (folder / "docs" / "agents").is_dir()
+    except OSError:
+        return False
 
 
 # ----------------------------------------------------------------------------- files
