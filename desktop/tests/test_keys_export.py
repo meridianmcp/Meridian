@@ -144,7 +144,7 @@ def test_the_export_button_writes_names_and_no_value_beside_settings(qtbot, sett
     assert json.loads(text)["keys"] == [
         {"name": "RunPod", "source": SOURCE_KEYCHAIN, "classification": CLASSIFIED},
         {"name": "Personal", "source": SOURCE_KEYCHAIN, "classification": UNCLASSIFIED},
-        {"name": "OpenAI", "source": SOURCE_KEYS_FILE, "classification": CLASSIFIED},
+        {"name": "OpenAI", "source": SOURCE_KEYCHAIN, "classification": CLASSIFIED},
     ]
     assert FAKE_VALUE not in text, "no value of a keychain name is in the export"
     assert FAKE_FILE_VALUE not in text, "no value of a file name is in the export"

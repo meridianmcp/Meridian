@@ -92,6 +92,7 @@ def test_marking_a_key_critical_shows_the_badge_and_saves_the_mark_in_settings(q
     registry = FakeUserRegistry()
     _give(backend, "key-openai")
     section = _section(qtbot, settings_path, backend, registry)
+    section.findChild(QPushButton, "keys-list-toggle").click()  # the list starts collapsed
     assert not _badge(section, "openai").isVisibleTo(section)
 
     _box(section, "openai").setChecked(True)
@@ -154,6 +155,7 @@ def test_a_settings_write_that_fails_puts_the_box_back_and_says_so(qtbot, settin
 def test_the_search_still_filters_when_a_critical_key_is_listed_first(qtbot, settings_path):
     backend = MemoryKeyring()
     section = _section(qtbot, settings_path, backend, FakeUserRegistry())
+    section.findChild(QPushButton, "keys-list-toggle").click()  # the list starts collapsed
     _box(section, "anthropic").setChecked(True)
 
     section._search.setText("open")
