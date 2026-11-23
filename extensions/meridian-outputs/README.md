@@ -32,6 +32,9 @@ Or add to your MCP client config:
 | Tool | Description |
 |------|-------------|
 | `search_outputs` | BM25 full-text search over CSV/JSON/text/PDF files (body content) and NPZ archives (array names, shape tokens such as `100x3`, dtypes; headers only, stdlib, never unpickled), plus filename-only search over everything else (NPY etc.), with a literal-filename-match boost and an optional `subtree` scope. `content_extractors` in the response reports `pypdf_missing` when PDFs fall back to filename-only |
+| `list_registered_roots` | List the pre-registered outputs roots (named directories from the JSON file named by `MERIDIAN_OUTPUTS_ROOTS`), with whether each directory exists on this host. Empty when no registry file is set |
+| `search_registered` | The pre-registered mode of `search_outputs`: takes a root `name` instead of a directory, so the directory comes from the registry. Same response, plus `root`. An unknown or missing root returns `error` with empty `hits` and never searches |
+| `search_code_registered` | BM25 search over the source code in a pre-registered root (takes a root `name`). Ranks source files such as `.py`, `.ts` and `.md` by keyword and returns up to three matching lines per file. Skips VCS data, caches, virtual environments and secret-shaped files. The index is stored in the root as `.meridian-code-index` and rebuilt only when files change. An unknown root returns `error` with empty `hits` |
 | `register_output_paths` | Directly register a known list of output paths so they're searchable immediately, without waiting for the ambient walk |
 | `get_convergence_state` | Read-only snapshot of how far the index walk has progressed (never triggers indexing) |
 | `search_logs` | Disposable regex search over a log directory tree (ripgrep tier 0, pure-Python fallback, timestamp/JSON sniffing tier 1) |
