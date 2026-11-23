@@ -58,6 +58,7 @@ NO_CHECKOUT_TEXT = "No Meridian checkout is set in Settings, so only the global 
 FILE_COLUMNS = ("File", "Checked in", "Size", "Flags", "Note")
 SECTION_COLUMNS = ("Lines", "Section", "Label", "Meridian", "Size", "Flags")
 ALL_LABELS = "All labels"
+SAVED_PROJECT_TEXT = "Saved Meridian checkout (Settings)"
 CODEX_CAP_TEXT = "{kib:.1f} of 32 KiB read by Codex (estimate)"
 CODEX_OVER_TEXT = "{kib:.1f} KiB across the two AGENTS.md files, over the 32 KiB Codex cap (estimate)"
 
@@ -86,7 +87,7 @@ class _ReadJob(QRunnable):
 class InstructionsPanel(QWidget):
     """The Instructions page: a file table, a section table for the selected file, the section text, and the flags."""
 
-    def __init__(self, provider: Callable[[], Snapshot], parent: QWidget | None = None) -> None:
+    def __init__(self, provider: Callable[[str | None], Snapshot], parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("instructions-panel")
         self._provider = provider
@@ -96,6 +97,14 @@ class InstructionsPanel(QWidget):
         self._owner = object()
         self._snapshot: Snapshot | None = None
         self._file_name: str | None = None
+        # The project the next read uses. None means the Meridian checkout saved in Settings.
+        self._selected_checkout: str | None = None
+        self._project_paths: tuple[str, ...] | None = None
+
+        self._project = QComboBox()
+        self._project.setObjectName("instructions-project")
+        self._project.addItem(SAVED_PROJECT_TEXT, None)
+        self._project.currentIndexChanged.connect(lambda _index: self._on_project_changed())
 
         heading = make_selectable(QLabel(HEADING_TEXT))
         heading.setObjectName("instructions-heading")
@@ -146,7 +155,7 @@ class InstructionsPanel(QWidget):
 
         self._search = QLineEdit()
         self._search.setObjectName("instructions-search")
-        self._search.setPlaceholderText("Search section headings")
+        self._search.setPlaceholderText("Search section headings and text")
         self._search.textChanged.connect(lambda _text: self._fill_sections())
 
         self._sections = QTableWidget(0, len(SECTION_COLUMNS))
@@ -193,6 +202,7 @@ class InstructionsPanel(QWidget):
         top.addWidget(self._refresh)
 
         filters = QHBoxLayout()
+        filters.addWidget(self._project, 1)
         filters.addWidget(self._label_filter)
         filters.addWidget(self._meridian_only)
         filters.addWidget(self._flagged_only)
@@ -224,12 +234,14 @@ class InstructionsPanel(QWidget):
         self._generation += 1
         generation = self._generation
         self._refresh.setEnabled(False)
+        self._project.setEnabled(False)
         self._status.setText(CHECKING_TEXT)
         owner = self._owner
         delivery = shared_delivery()
+        checkout = self._selected_checkout
         QThreadPool.globalInstance().start(
             _ReadJob(
-                self._provider,
+                lambda: self._provider(checkout),
                 lambda result: delivery.delivered.emit(Delivered(owner, (generation, result))),
             )
         )
@@ -246,6 +258,7 @@ class InstructionsPanel(QWidget):
             return
         self._busy = False
         self._refresh.setEnabled(True)
+        self._project.setEnabled(True)
         if isinstance(result, Snapshot):
             self._show(result)
             self._status.setText(f"Read at {datetime.now().strftime('%H:%M')}. Nothing is edited.")
@@ -254,8 +267,34 @@ class InstructionsPanel(QWidget):
 
     # ----------------------------------------------------------- showing
 
+    def _fill_projects(self, projects: tuple[str, ...]) -> None:
+        """List the projects found on this PC. The current choice stays selected, even when the new list lacks it."""
+        if projects == self._project_paths:
+            return
+        self._project_paths = projects
+        keep = self._selected_checkout
+        self._project.blockSignals(True)
+        self._project.clear()
+        self._project.addItem(SAVED_PROJECT_TEXT, None)
+        for path in projects:
+            self._project.addItem(path, path)
+        if keep is not None and self._project.findData(keep) < 0:
+            self._project.addItem(keep, keep)
+        index = 0 if keep is None else self._project.findData(keep)
+        self._project.setCurrentIndex(index if index >= 0 else 0)
+        self._project.blockSignals(False)
+
+    @Slot()
+    def _on_project_changed(self) -> None:
+        chosen = self._project.currentData()
+        if chosen == self._selected_checkout:
+            return
+        self._selected_checkout = chosen
+        self.refresh()
+
     def _show(self, snapshot: Snapshot) -> None:
         self._snapshot = snapshot
+        self._fill_projects(snapshot.projects)
         self._checkout.setText(
             f"Reading project files from: {snapshot.checkout}" if snapshot.checkout else NO_CHECKOUT_TEXT
         )
@@ -337,7 +376,7 @@ class InstructionsPanel(QWidget):
                 continue
             if self._flagged_only.isChecked() and not section.flags:
                 continue
-            if needle and needle not in section.title.lower():
+            if needle and needle not in section.title.lower() and needle not in section.body.lower():
                 continue
             out.append(section)
         return out
