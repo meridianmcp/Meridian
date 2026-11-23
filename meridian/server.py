@@ -656,7 +656,10 @@ async def lifespan(app: FastAPI):
 
     # v0.4.2 — periodic auto-summary task. Interval comes from env so
     # tests can run it on a sub-second cadence; default is ten minutes.
-    interval_s = float(os.environ.get("MERIDIAN_AUTO_SUMMARY_INTERVAL", 600))
+    # 3600 s: the sweep batches auto-summary, session expiry and the PID watchdog
+    # into one hourly pass. Lag of up to an hour is accepted so the hosted database
+    # can sleep between passes. Override with MERIDIAN_AUTO_SUMMARY_INTERVAL.
+    interval_s = float(os.environ.get("MERIDIAN_AUTO_SUMMARY_INTERVAL", 3600))
     app.state.last_storage_check_ts = 0.0  # epoch seconds
 
     async def _auto_summary_loop() -> None:
@@ -840,6 +843,12 @@ async def lifespan(app: FastAPI):
 
     keepalive_task = asyncio.create_task(_run_session_keepalive_loop(db, app))
     app.state.keepalive_task = keepalive_task
+    # Cross-machine event bus: relay project events from the other Fly machines to
+    # this machine's WebSocket clients. Fails open when Redis is not configured.
+    from . import event_bus as _event_bus  # noqa: PLC0415
+    from .db import _deliver_event_local  # noqa: PLC0415
+    event_bus_task = asyncio.create_task(_event_bus.run_subscriber(_deliver_event_local))
+    app.state.event_bus_task = event_bus_task
 
     # 57f7f7ba — autonomous dispatcher daemon.
     # GUARDRAIL: DEFAULT OFF. start_dispatcher_if_enabled is a no-op unless
@@ -883,6 +892,14 @@ async def lifespan(app: FastAPI):
         watch_task.cancel()
         version_task.cancel()
         keepalive_task.cancel()
+        # Stop the cross-machine bus: pending publishes are cancelled, and the
+        # subscriber is awaited so its pubsub connection closes before shutdown.
+        _event_bus.cancel_inflight()
+        event_bus_task.cancel()
+        try:
+            await event_bus_task
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001 — shutdown must not fail here
+            pass
         # Write buffered Redis command counts while the DB is still open.
         try:
             from . import redis_bridge as _redis_bridge  # noqa: PLC0415
