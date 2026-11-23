@@ -25,6 +25,19 @@ Or add to your MCP client config:
 }
 ```
 
+### Running it on a Raspberry Pi over SSH
+
+`scripts/setup_pi_search.ps1` sets up the search server on a Pi and registers it in Claude Code on this PC. It needs an ssh alias for the Pi that logs in with a key (for example `meridian-pi` in `~/.ssh/config`). The script re-checks each step, so it is safe to run again.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup_pi_search.ps1 -DryRun
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup_pi_search.ps1
+```
+
+Switches: `-HostAlias` (default `meridian-pi`), `-NamePrefix` (default `pi`), `-SkipCodeIndex` (the codebase-memory index takes several minutes), `-SkipPcRegistration`, `-SyncOnly` (refresh the copies after a change).
+
+The script is tested on a Pi that already has everything in place. A fresh Pi has not been run through it end to end.
+
 ## Tools
 
 ### Search & indexing
