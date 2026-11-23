@@ -14,7 +14,8 @@ read is not cancelled: a read on a stuck disk holds Refresh until it returns.
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timezone
+from pathlib import Path
 
 from PySide6.QtCore import QRunnable, QThreadPool, Qt, Slot
 from PySide6.QtGui import QBrush, QColor, QShowEvent
@@ -32,6 +33,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSplitter,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -43,8 +45,11 @@ from meridian_desktop.instruction_sources import (
     LABEL_TEXT,
     Flag,
     Label,
+    RuleFileRefused,
     Section,
     Snapshot,
+    read_rule_file,
+    write_rule_file,
 )
 from meridian_desktop.ui.delivery import Delivered, shared_delivery
 from meridian_desktop.ui.text import SELECTABLE_TEXT, enable_table_copy, enable_widget_copy, make_selectable
@@ -59,7 +64,15 @@ WAITING_TEXT = "Press Refresh to read the instruction files. Nothing is edited."
 CHECKING_TEXT = "Reading the instruction files. Nothing is edited."
 FAILED_TEXT = "The instruction files could not be read ({})."
 NO_CHECKOUT_TEXT = "No Meridian checkout is set in Settings, so only the global files are read."
-FILE_COLUMNS = ("File", "Checked in", "Size", "Flags")
+FILE_COLUMNS = ("File", "Loaded by", "Checked in", "Size", "Flags")
+SAVE_TEXT = "Save"
+REVERT_TEXT = "Revert"
+BACK_TEXT = "Back to reading"
+EDIT_TEXT = "Edit this file"
+SAVED_TEXT = (
+    "Saved. The old text is in a backup. Claude and Codex read rule files when a session starts, so start a new "
+    "session to use the change."
+)
 SECTION_COLUMNS = ("Lines", "Section", "Label", "Meridian", "Size", "Flags")
 # A light tint per label, so the labels tell apart at a glance. The text keeps the default colour.
 _TINTS = ("#dbeafe", "#dcfce7", "#fef3c7", "#fce7f3", "#ede9fe", "#e5e7eb", "#ffedd5")
@@ -94,10 +107,21 @@ class _ReadJob(QRunnable):
 class InstructionsPanel(QWidget):
     """The Instructions page: a file table, a section table for the selected file, the section text, and the flags."""
 
-    def __init__(self, provider: Callable[[str | None], Snapshot], parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        provider: Callable[[str | None], Snapshot],
+        parent: QWidget | None = None,
+        *,
+        backup_dir: Path | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setObjectName("instructions-panel")
         self._provider = provider
+        # Where a save keeps the old text. None means saving is off, so the editor can only be read.
+        self._backup_dir = backup_dir
+        self._original = ""
+        self._line_endings = "\n"
+        self._editing_location: str | None = None
         self._busy = False
         self._read_once = False
         self._generation = 0
@@ -122,6 +146,11 @@ class InstructionsPanel(QWidget):
         self._refresh = QPushButton(REFRESH_TEXT)
         self._refresh.setObjectName("instructions-refresh")
         self._refresh.clicked.connect(lambda _checked=False: self.refresh())
+
+        self._edit = QPushButton(EDIT_TEXT)
+        self._edit.setObjectName("instructions-edit")
+        self._edit.setEnabled(False)
+        self._edit.clicked.connect(lambda _checked=False: self._on_edit_clicked())
 
         self._checkout = make_selectable(QLabel(""))
         self._checkout.setObjectName("instructions-checkout")
@@ -186,6 +215,39 @@ class InstructionsPanel(QWidget):
         self._detail.setPlainText("Select a section to read it here.")
         enable_widget_copy(self._detail)
 
+        # The editing page. The reading page and this one share a stack, so the pane keeps its place in the splitter.
+        self._editor = QPlainTextEdit()
+        self._editor.setObjectName("instructions-editor")
+        self._editor.textChanged.connect(self._on_editor_changed)
+        self._editor_status = make_selectable(QLabel(""))
+        self._editor_status.setObjectName("instructions-editor-status")
+        self._editor_status.setWordWrap(True)
+        self._save = QPushButton(SAVE_TEXT)
+        self._save.setObjectName("instructions-save")
+        self._save.setEnabled(False)
+        self._save.clicked.connect(lambda _checked=False: self._on_save_clicked())
+        self._revert = QPushButton(REVERT_TEXT)
+        self._revert.setObjectName("instructions-revert")
+        self._revert.clicked.connect(lambda _checked=False: self._on_revert_clicked())
+        self._back = QPushButton(BACK_TEXT)
+        self._back.setObjectName("instructions-back")
+        self._back.clicked.connect(lambda _checked=False: self._on_back_clicked())
+        editor_buttons = QHBoxLayout()
+        editor_buttons.addWidget(self._save)
+        editor_buttons.addWidget(self._revert)
+        editor_buttons.addStretch(1)
+        editor_buttons.addWidget(self._back)
+        editor_page = QWidget()
+        editor_column = QVBoxLayout(editor_page)
+        editor_column.setContentsMargins(0, 0, 0, 0)
+        editor_column.addWidget(self._editor_status)
+        editor_column.addWidget(self._editor, 1)
+        editor_column.addLayout(editor_buttons)
+        self._text_stack = QStackedWidget()
+        self._text_stack.setObjectName("instructions-text-stack")
+        self._text_stack.addWidget(self._detail)
+        self._text_stack.addWidget(editor_page)
+
         self._flags_heading = make_selectable(QLabel("Flags (0)"))
         self._flags_heading.setObjectName("instructions-flags-heading")
         self._flags = QPlainTextEdit()
@@ -209,6 +271,7 @@ class InstructionsPanel(QWidget):
         top = QHBoxLayout()
         top.addWidget(heading)
         top.addStretch(1)
+        top.addWidget(self._edit)
         top.addWidget(self._refresh)
 
         filters = QHBoxLayout()
@@ -237,7 +300,7 @@ class InstructionsPanel(QWidget):
         flags_column.addWidget(self._flags)
         panes = QSplitter(Qt.Orientation.Vertical)
         panes.setObjectName("instructions-panes")
-        for pane in (self._files, sections_pane, self._detail, flags_pane):
+        for pane in (self._files, sections_pane, self._text_stack, flags_pane):
             panes.addWidget(pane)
         for index, stretch in enumerate((3, 4, 3, 1)):
             panes.setStretchFactor(index, stretch)
@@ -340,6 +403,7 @@ class InstructionsPanel(QWidget):
             flag_count = len(file.flags)
             cells = (
                 file.name,
+                file.loaded_by,
                 "Yes" if file.checked_in else "No (not in git)",
                 _size_text(file.size_bytes) if file.present else "not found",
                 str(flag_count) if flag_count else "",
@@ -380,9 +444,11 @@ class InstructionsPanel(QWidget):
             self._file_name = None
             self._sections.setRowCount(0)
             self._detail.setPlainText("")
+            self._edit.setEnabled(False)
             return
         index = rows[0].row()
         self._file_name = self._snapshot.files[index].name
+        self._edit.setEnabled(self._snapshot.files[index].editable)
         self._fill_sections()
 
     def _selected_file(self):
@@ -472,6 +538,83 @@ class InstructionsPanel(QWidget):
         for flag in section.flags:
             header.append(f"[{flag.severity.value}] {flag.message}")
         self._detail.setPlainText("\n".join(header) + "\n\n" + section.body)
+
+    # ----------------------------------------------------------- editing
+
+    def _editable_locations(self) -> tuple[str, ...]:
+        if self._snapshot is None:
+            return ()
+        return tuple(file.location for file in self._snapshot.files if file.editable)
+
+    def _has_unsaved(self) -> bool:
+        return self._editing_location is not None and self._editor.toPlainText() != self._original
+
+    @Slot()
+    def _on_edit_clicked(self) -> None:
+        file = self._selected_file()
+        if file is None or not file.editable:
+            return
+        if self._has_unsaved():
+            self._editor_status.setText("Save or Revert the open file first. Nothing was discarded.")
+            return
+        try:
+            text = read_rule_file(file.location, self._editable_locations())
+        except RuleFileRefused as exc:
+            self._status.setText(str(exc))
+            return
+        self._editing_location = file.location
+        self._line_endings = "\r\n" if "\r\n" in text else "\n"
+        self._editor.setPlainText(text)
+        # The editor keeps \n only. The original is compared in that form, so opening a file alone is not a change.
+        self._original = self._editor.toPlainText()
+        self._save.setEnabled(self._backup_dir is not None)
+        self._revert.setEnabled(False)
+        self._editor_status.setText(f"Editing {file.name}. Nothing is saved until you press Save.")
+        self._text_stack.setCurrentIndex(1)
+
+    @Slot()
+    def _on_editor_changed(self) -> None:
+        if self._editing_location is None:
+            return
+        dirty = self._has_unsaved()
+        self._revert.setEnabled(dirty)
+        if dirty:
+            self._editor_status.setText("Unsaved changes. Save keeps the old text in a backup first.")
+
+    @Slot()
+    def _on_save_clicked(self) -> None:
+        if self._editing_location is None or self._backup_dir is None:
+            return
+        text = self._editor.toPlainText()
+        if self._line_endings == "\r\n":
+            text = text.replace("\n", "\r\n")
+        try:
+            write_rule_file(
+                self._editing_location,
+                text,
+                self._editable_locations(),
+                self._backup_dir,
+                datetime.now(timezone.utc),
+            )
+        except RuleFileRefused as exc:
+            self._editor_status.setText(str(exc))
+            return
+        self._original = self._editor.toPlainText()
+        self._revert.setEnabled(False)
+        self._editor_status.setText(SAVED_TEXT)
+        self.refresh()
+
+    @Slot()
+    def _on_revert_clicked(self) -> None:
+        self._editor.setPlainText(self._original)
+
+    @Slot()
+    def _on_back_clicked(self) -> None:
+        if self._has_unsaved():
+            self._editor_status.setText("Save or Revert before going back. Nothing was discarded.")
+            return
+        self._editing_location = None
+        self._text_stack.setCurrentIndex(0)
 
     # ----------------------------------------------------------- events
 
