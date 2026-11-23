@@ -1892,7 +1892,12 @@ function _armAccountSwitchWatch(loadedEmail: any) {
   // decision_pinned, sprint_item_added, goal_updated, hitl_filed) now drive live
   // section refreshes, and _refreshOnFocus catches new projects on tab focus.
 
-  setInterval(_checkAccountSwitch, 60000);
+  // Hidden tabs skip the backstop check (each one is a /me call, two database
+  // reads). The focus path above still catches a switch when the tab is seen again.
+  setInterval(() => {
+    if (document.visibilityState !== 'visible') return;
+    _checkAccountSwitch();
+  }, 60000);
 
 }
 
@@ -11139,10 +11144,24 @@ function initHitlPanel() {
   // isn't open yet (no WS listener) the event is dropped silently.
   // 0b9b12c8 — 10s (was 60s) so a blocking HITL appears promptly even when WS
   // push is missed.
+  // Hidden tabs skip the poll: each tick is database work that keeps the hosted
+  // database awake, and nobody is looking at a hidden tab. A tab that becomes
+  // visible again refreshes once, so nothing waits for the next tick.
   if (_hitlPollTimer) clearInterval(_hitlPollTimer);
-  _hitlPollTimer = setInterval(refreshHitl, 10000);
+  _hitlPollTimer = setInterval(() => {
+    if (document.visibilityState !== 'visible') return;
+    refreshHitl();
+  }, 10000);
+  if (!_hitlVisibilityArmed) {
+    _hitlVisibilityArmed = true;
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') refreshHitl();
+    });
+  }
 
 }
+
+let _hitlVisibilityArmed = false;
 
 
 

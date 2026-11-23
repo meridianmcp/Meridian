@@ -13177,7 +13177,10 @@ ${n2.tags || ""}`.toLowerCase();
         _refreshOnFocus();
       }
     });
-    setInterval(_checkAccountSwitch2, 6e4);
+    setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      _checkAccountSwitch2();
+    }, 6e4);
   }
   async function _refreshOnFocus() {
     try {
@@ -19183,8 +19186,18 @@ get_context_block(project_id="${PROJECT_QUOTE}", mode="full")`;
     }
     refreshHitl();
     if (_hitlPollTimer) clearInterval(_hitlPollTimer);
-    _hitlPollTimer = setInterval(refreshHitl, 1e4);
+    _hitlPollTimer = setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      refreshHitl();
+    }, 1e4);
+    if (!_hitlVisibilityArmed) {
+      _hitlVisibilityArmed = true;
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") refreshHitl();
+      });
+    }
   }
+  var _hitlVisibilityArmed = false;
   function setVtabCountBadge2(selector, count) {
     document.querySelectorAll(selector).forEach((badge) => {
       badge.textContent = String(count);
