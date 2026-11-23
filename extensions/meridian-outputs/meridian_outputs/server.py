@@ -72,6 +72,7 @@ Security notes:
 from __future__ import annotations
 
 import base64
+import os
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
@@ -80,6 +81,7 @@ from . import (
     annotate,
     artifact_registry,
     classify,
+    code_search,
     derived_cache,
     file_inspector,
     fingerprint,
@@ -87,6 +89,7 @@ from . import (
     provenance,
     provenance_status,
     research_evidence,
+    roots,
     run_manifest,
     search,
 )
@@ -244,6 +247,84 @@ def search_outputs(
         max_seconds=max_seconds,
         subtree=subtree,
     )
+
+
+@mcp.tool()
+def list_registered_roots() -> dict[str, Any]:
+    """List the pre-registered outputs roots this server can search by name.
+
+    Roots come from the JSON file named by the MERIDIAN_OUTPUTS_ROOTS environment
+    variable (see roots.py). Each entry reports whether its directory exists on
+    this host right now. With no registry file set, the list is empty.
+    """
+    try:
+        registry = roots.load_registry()
+    except roots.RootError as exc:
+        return {"error": str(exc), "registry_file": roots.registry_path(), "roots": []}
+    return {
+        "registry_file": roots.registry_path(),
+        "roots": [
+            {"name": name, "path": path, "exists": os.path.isdir(path)}
+            for name, path in sorted(registry.items())
+        ],
+    }
+
+
+@mcp.tool()
+def search_registered(
+    root: str,
+    query: str,
+    limit: int = 10,
+    include_archival: bool = True,
+    max_seconds: float | None = outputs_local.DEFAULT_REBUILD_BUDGET_SECONDS,
+    subtree: str | None = None,
+) -> dict[str, Any]:
+    """BM25 search over a pre-registered outputs root, named by ``root``.
+
+    Same behaviour and response as ``search_outputs``, except that the directory
+    comes from the registry instead of the caller. This tool cannot be pointed at
+    an unregistered directory. Use ``list_registered_roots`` to see the names. On
+    an unknown or missing root the response is ``{"error": ..., "root": ...}``
+    with empty ``hits``. A successful response carries ``"root"``.
+    """
+    try:
+        outputs_dir = roots.resolve_root(root)
+    except roots.RootError as exc:
+        return {"error": str(exc), "root": root, "hits": []}
+    result = search.search_outputs(
+        outputs_dir,
+        query,
+        limit=limit,
+        include_archival=include_archival,
+        max_seconds=max_seconds,
+        subtree=subtree,
+    )
+    result["root"] = root
+    return result
+
+
+@mcp.tool()
+def search_code_registered(root: str, query: str, limit: int = 10) -> dict[str, Any]:
+    """BM25 search over the source code in a pre-registered root, named by ``root``.
+
+    This is the code leg of the search server. ``search_registered`` covers
+    outputs data and prose. This tool ranks source files (for example .py, .ts,
+    .md, .toml) by keyword and returns up to three matching lines per file. It
+    skips VCS data, caches, virtual environments and secret-shaped files. The
+    index lives in the root as ``.meridian-code-index`` and is rebuilt only when
+    files change. On an unknown or missing root the response is
+    ``{"error": ..., "root": ...}`` with empty ``hits``.
+    """
+    try:
+        code_dir = roots.resolve_root(root)
+    except roots.RootError as exc:
+        return {"error": str(exc), "root": root, "hits": []}
+    try:
+        result = code_search.search_code(code_dir, query, limit=limit)
+    except code_search.CodeSearchError as exc:
+        return {"error": str(exc), "root": root, "hits": []}
+    result["root"] = root
+    return result
 
 
 @mcp.tool()
