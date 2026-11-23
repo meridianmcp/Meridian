@@ -126,6 +126,9 @@ def test_refresh_buttons_in_a_tab_finish_without_error(qtbot, settings_path, nam
     window = _window(qtbot, settings_path)
     index = EXPECTED_TABS.index(name)
     page = _show(qtbot, window, index)
+    if name == "Keys":
+        # The keys list starts collapsed, and the RunPod card's Refresh button sits inside it, so open the list first.
+        page.findChild(QPushButton, "keys-list-toggle").click()
 
     def _enabled_refresh():
         return [

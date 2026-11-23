@@ -118,10 +118,22 @@ def _empty_keychain() -> KeyringSecretStore:
     return KeyringSecretStore(backend=MemoryKeyring())
 
 
-def _section(qtbot, settings_path: Path, backend, *, transport=None, choose=None) -> KeysSection:
-    """A Keys block over the given keychain. ``choose`` is the file dialog fake. Its first read is awaited."""
+def _section(
+    qtbot, settings_path: Path, backend, *, transport=None, choose=None, confirm=None, confirm_replace=None
+) -> KeysSection:
+    """A Keys block over the given keychain. ``choose`` is the file dialog fake. Its first read is awaited.
+
+    The Yes or No questions are fakes, so no modal dialog opens: removing a key is confirmed, and replacing a stored value
+    is refused unless a test asks for it.
+    """
     keys = ApiKeys(SettingsStore(settings_path), KeyringSecretStore(backend=backend))
-    section = KeysSection(keys, transport=transport, choose_file=choose)
+    section = KeysSection(
+        keys,
+        transport=transport,
+        choose_file=choose,
+        confirm=confirm if confirm is not None else (lambda *_args: True),
+        confirm_replace=confirm_replace if confirm_replace is not None else (lambda *_args: False),
+    )
     qtbot.addWidget(section)
     qtbot.waitUntil(lambda: not section.loading, timeout=5000)
     return section
@@ -506,24 +518,24 @@ def test_a_service_with_no_check_reads_neither_the_file_nor_the_keychain(tmp_pat
 # ----------------------------------------------------------- the Keys block
 
 
-def test_choosing_a_file_lists_its_names_as_from_file_and_copies_nothing_to_the_keychain(
-    qtbot, settings_path, tmp_path
-):
+def test_choosing_a_file_stores_its_new_names_and_shows_them_as_keychain_names(qtbot, settings_path, tmp_path):
     path = _write(tmp_path, {"OpenAI": FAKE_VALUE, "Anthropic": FAKE_VALUE_TWO})
     backend = MemoryKeyring()
     section = _section(qtbot, settings_path, backend, choose=_chooser(path))
 
     _choose(section)
 
-    assert section.findChild(QLabel, "keys-entry-openai-status").text() == FROM_FILE_NOTE
-    assert section.findChild(QLabel, "keys-entry-anthropic-status").text() == FROM_FILE_NOTE
-    assert section.findChild(QLineEdit, "keys-entry-openai-value") is None, "a file name has no value box"
-    assert section.findChild(QLabel, "keys-file-status").text() == FILE_LISTED_MANY_TEXT.format(count=2)
+    assert section.findChild(QLabel, "keys-entry-openai-status").text() == STATUS_TEXT[STATUS_SET]
+    assert section.findChild(QLabel, "keys-entry-anthropic-status").text() == STATUS_TEXT[STATUS_SET]
+    assert section.findChild(QLineEdit, "keys-entry-openai-value") is not None, "a stored name has a value box"
+    assert section.findChild(QLabel, "keys-file-status").text() == keys_module.LOAD_DONE_TEXT.format(
+        saved=2, updated=0, left=0, same=0, skipped=0
+    )
     assert section.findChild(QLabel, "keys-file-path").text() == FILE_PATH_TEXT.format(name="my-keys.json")
     saved = SettingsStore(settings_path).load().settings
     assert saved.keys_file_path == path
-    assert saved.key_names == (), "a file name is not saved as a keychain name"
-    assert backend.snapshot() == {}, "nothing is copied to the keychain"
+    assert set(saved.key_names) >= {"OpenAI", "Anthropic"}
+    assert backend.snapshot()[(KEY_SERVICE, account_for("OpenAI"))] == FAKE_VALUE
     assert FAKE_VALUE not in _all_text(section)
     assert FAKE_VALUE not in settings_path.read_text(encoding="utf-8")
 
@@ -596,7 +608,7 @@ def test_a_check_on_a_from_file_name_reads_the_value_from_the_file(qtbot, settin
     assert FAKE_VALUE not in _all_text(section)
 
 
-def test_a_check_on_a_from_file_name_that_the_file_later_drops_says_so(qtbot, settings_path, tmp_path):
+def test_a_check_on_a_stored_key_still_works_after_the_file_drops_its_name(qtbot, settings_path, tmp_path):
     path = _write(tmp_path, {"OpenAI": FAKE_VALUE})
     transport = FakeTransport(200)
     section = _section(qtbot, settings_path, MemoryKeyring(), transport=transport, choose=_chooser(path))
@@ -605,32 +617,30 @@ def test_a_check_on_a_from_file_name_that_the_file_later_drops_says_so(qtbot, se
     section.findChild(QPushButton, "keys-entry-openai-check").click()
     result = section.findChild(QLabel, "keys-entry-openai-check-result")
 
-    qtbot.waitUntil(lambda: result.text() == NOT_IN_FILE_TEXT.format(name="OpenAI"), timeout=5000)
+    qtbot.waitUntil(lambda: result.text() == WORKS_TEXT, timeout=5000)
 
-    assert transport.calls == []
+    assert len(transport.calls) == 1, "the check uses the stored value, which the file no longer has to supply"
 
 
-def test_remove_on_a_from_file_name_hides_it_for_this_session_and_leaves_the_file_unchanged(
+def test_remove_on_a_stored_name_deletes_the_stored_value_and_leaves_the_file_unchanged(
     qtbot, settings_path, tmp_path
 ):
     path = _write(tmp_path, {"OpenAI": FAKE_VALUE, "Anthropic": FAKE_VALUE_TWO})
     _pin(path)
     before = _state(path)
-    section = _section(qtbot, settings_path, MemoryKeyring(), choose=_chooser(path))
+    backend = MemoryKeyring()
+    section = _section(qtbot, settings_path, backend, choose=_chooser(path))
     _choose(section)
 
     section.findChild(QPushButton, "keys-entry-openai-remove").click()
-    qtbot.waitUntil(lambda: section.findChild(QWidget, "keys-entry-openai") is None, timeout=5000)
+    qtbot.waitUntil(
+        lambda: section.findChild(QLabel, "keys-entry-openai-status").text() == FROM_FILE_NOTE, timeout=5000
+    )
 
-    message = section.findChild(QLabel, "keys-message").text()
-    assert message == REMOVED_FROM_FILE_TEXT.format(name="OpenAI")
-    assert "unchanged" in message
-    assert section.findChild(QWidget, "keys-entry-anthropic") is not None
+    assert (KEY_SERVICE, account_for("OpenAI")) not in backend.snapshot(), "the stored value is deleted"
     assert _state(path) == before, "the file is not written"
     assert SettingsStore(settings_path).load().settings.keys_file_path == path, "the file stays chosen"
-
-    section.refresh()
-    assert section.findChild(QWidget, "keys-entry-openai") is None, "a refresh does not bring the removed name back"
+    assert section.findChild(QLabel, "keys-entry-anthropic-status").text() == STATUS_TEXT[STATUS_SET]
 
 
 def test_a_missing_file_says_so_plainly_on_the_block(qtbot, settings_path, tmp_path):
@@ -645,20 +655,23 @@ def test_a_missing_file_says_so_plainly_on_the_block(qtbot, settings_path, tmp_p
     assert section.findChild(QWidget, "keys-entry-openai") is None
 
 
-def test_stop_using_the_file_clears_the_path_and_its_names_and_leaves_the_file(qtbot, settings_path, tmp_path):
+def test_stop_using_the_file_clears_the_path_and_keeps_the_stored_keys_and_leaves_the_file(
+    qtbot, settings_path, tmp_path
+):
     path = _write(tmp_path, {"OpenAI": FAKE_VALUE})
     _pin(path)
     before = _state(path)
-    section = _section(qtbot, settings_path, MemoryKeyring(), choose=_chooser(path))
+    backend = MemoryKeyring()
+    section = _section(qtbot, settings_path, backend, choose=_chooser(path))
     assert not section.findChild(QPushButton, "keys-file-stop").isEnabled(), "there is nothing to stop yet"
     _choose(section)
 
     section.findChild(QPushButton, "keys-file-stop").click()
-    qtbot.waitUntil(lambda: section.findChild(QWidget, "keys-entry-openai") is None, timeout=5000)
 
     assert SettingsStore(settings_path).load().settings.keys_file_path == ""
     assert section.findChild(QLabel, "keys-file-path").text() == NO_FILE_TEXT
     assert section.findChild(QLabel, "keys-message").text() == FILE_STOPPED_TEXT
+    assert (KEY_SERVICE, account_for("OpenAI")) in backend.snapshot(), "stopping the file does not delete a stored key"
     assert _state(path) == before
 
 
@@ -676,7 +689,7 @@ def test_a_name_in_both_the_keychain_and_the_file_shows_once_as_the_keychain_nam
     assert FAKE_VALUE_TWO not in _all_text(section)
 
 
-def test_a_file_that_goes_bad_after_it_was_chosen_lists_nothing_and_says_why(qtbot, settings_path, tmp_path):
+def test_a_file_that_goes_bad_after_it_was_chosen_says_why_and_keeps_the_stored_key(qtbot, settings_path, tmp_path):
     path = _write(tmp_path, {"OpenAI": FAKE_VALUE})
     section = _section(qtbot, settings_path, MemoryKeyring(), choose=_chooser(path))
     _choose(section)
@@ -684,11 +697,10 @@ def test_a_file_that_goes_bad_after_it_was_chosen_lists_nothing_and_says_why(qtb
 
     _write(tmp_path, '"now a string, not an object"')  # the whole file is refused now
     section.refresh()
-    qtbot.waitUntil(lambda: section.findChild(QWidget, "keys-entry-openai") is None, timeout=5000)
+    qtbot.waitUntil(lambda: "must hold one JSON object" in section.findChild(QLabel, "keys-file-status").text(), timeout=5000)
 
-    status = section.findChild(QLabel, "keys-file-status").text()
-    assert "must hold one JSON object" in status
-    assert FAKE_VALUE not in status
+    assert section.findChild(QWidget, "keys-entry-openai") is not None, "the stored key stays; only the file is refused"
+    assert FAKE_VALUE not in section.findChild(QLabel, "keys-file-status").text()
 
 
 def test_no_value_reaches_the_keychain_the_settings_file_or_any_text_on_the_block(qtbot, settings_path, tmp_path):
@@ -705,7 +717,7 @@ def test_no_value_reaches_the_keychain_the_settings_file_or_any_text_on_the_bloc
     request, _timeout = transport.calls[0]
     assert urllib.parse.urlsplit(request.full_url).hostname == "api.openai.com", "the value goes to the provider only"
     assert _header(request, "Authorization") == "Bearer " + FAKE_VALUE
-    assert backend.snapshot() == {}
+    assert backend.snapshot() == {(KEY_SERVICE, account_for("OpenAI")): FAKE_VALUE}, "the value lives only in the keychain"
     assert FAKE_VALUE not in settings_path.read_text(encoding="utf-8")
     assert FAKE_VALUE not in _all_text(section)
 
@@ -721,9 +733,10 @@ def test_the_file_is_never_written_by_choosing_checking_removing_or_stopping(qtb
     qtbot.waitUntil(lambda: result.text() == WORKS_TEXT, timeout=5000)
 
     section.findChild(QPushButton, "keys-entry-openai-remove").click()
-    qtbot.waitUntil(lambda: section.findChild(QWidget, "keys-entry-openai") is None, timeout=5000)
+    qtbot.waitUntil(
+        lambda: section.findChild(QLabel, "keys-entry-openai-status").text() == FROM_FILE_NOTE, timeout=5000
+    )
     section.findChild(QPushButton, "keys-file-stop").click()
-    qtbot.waitUntil(lambda: section.findChild(QWidget, "keys-entry-anthropic") is None, timeout=5000)
 
     assert _state(path) == before
 
@@ -753,65 +766,6 @@ def test_a_name_is_classified_when_it_is_a_known_service_or_a_built_in_name(monk
     assert split_by_classification(["Zeta", "Acme", "GitHub"]) == (["Acme", "GitHub"], ["Zeta"])
     monkeypatch.setattr(key_services, "SERVICES", (key_services.KeyService("Zeta", "A test service.", "a test page"),))
     assert is_classified("zeta") is True, "a name the known services list gains is classified at once"
-
-
-def test_no_file_name_is_a_known_service_so_the_block_shows_only_the_unclassified_group(qtbot, settings_path, tmp_path):
-    path = _write(tmp_path, {"Acme": FAKE_VALUE, "Zeta": FAKE_VALUE_TWO})
-    section = _section(qtbot, settings_path, MemoryKeyring(), choose=_chooser(path))
-
-    _choose(section)
-
-    assert section.findChild(QLabel, "keys-file-classified-heading").isHidden()
-    assert not section.findChild(QLabel, "keys-file-unclassified-heading").isHidden()
-    order = _layout_order(section)
-    assert order.index("keys-file-unclassified-heading") < order.index("keys-entry-acme") < order.index("keys-entry-zeta")
-
-
-def test_the_block_lists_the_classified_group_first_under_its_heading(qtbot, settings_path, tmp_path, monkeypatch):
-    # The block asks the registry through these two names, so the test puts one file name in the registry.
-    monkeypatch.setattr(keys_module, "is_classified", lambda name: name.casefold() == "openai")
-    monkeypatch.setattr(
-        keys_module,
-        "split_by_classification",
-        lambda names: (
-            [name for name in names if name.casefold() == "openai"],
-            [name for name in names if name.casefold() != "openai"],
-        ),
-    )
-    path = _write(tmp_path, {"Anthropic": FAKE_VALUE, "OpenAI": FAKE_VALUE_TWO, "GitHub": FAKE_VALUE})
-    section = _section(qtbot, settings_path, MemoryKeyring(), choose=_chooser(path))
-
-    _choose(section)
-
-    order = _layout_order(section)
-    classified = order.index("keys-file-classified-heading")
-    unclassified = order.index("keys-file-unclassified-heading")
-    assert classified < order.index("keys-entry-openai") < unclassified
-    assert unclassified < order.index("keys-entry-anthropic") < order.index("keys-entry-github")
-    assert not section.findChild(QLabel, "keys-file-classified-heading").isHidden()
-    assert not section.findChild(QLabel, "keys-file-unclassified-heading").isHidden()
-    assert FAKE_VALUE not in _all_text(section)
-    assert FAKE_VALUE_TWO not in _all_text(section)
-
-
-def test_a_group_heading_hides_when_the_search_hides_its_group(qtbot, settings_path, tmp_path, monkeypatch):
-    monkeypatch.setattr(keys_module, "is_classified", lambda name: name.casefold() == "openai")
-    monkeypatch.setattr(
-        keys_module,
-        "split_by_classification",
-        lambda names: (
-            [name for name in names if name.casefold() == "openai"],
-            [name for name in names if name.casefold() != "openai"],
-        ),
-    )
-    path = _write(tmp_path, {"Anthropic": FAKE_VALUE, "OpenAI": FAKE_VALUE_TWO})
-    section = _section(qtbot, settings_path, MemoryKeyring(), choose=_chooser(path))
-    _choose(section)
-
-    section.findChild(QLineEdit, "keys-search").setText("openai")
-
-    assert not section.findChild(QLabel, "keys-file-classified-heading").isHidden()
-    assert section.findChild(QLabel, "keys-file-unclassified-heading").isHidden()
 
 
 def test_an_imported_name_is_set_critical_or_non_critical_automatically_and_its_badge_matches(
