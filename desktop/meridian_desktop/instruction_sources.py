@@ -149,6 +149,8 @@ class Section:
     size_bytes: int
     body: str
     flags: tuple[Flag, ...]
+    # The heading level (1 for "#" through 6 for "######"). 0 when the section is not a heading.
+    level: int = 0
 
 
 @dataclass(frozen=True)
@@ -552,6 +554,7 @@ def _sections(target: _Target, text: str, checkout: Path | None, now: datetime) 
     spans = _spans(lines, fenced, target.kind)
 
     headings: dict[int, str] = {}
+    heading_levels: dict[int, int] = {}
     xml_tags: dict[int, str] = {}
     bounds: set[int] = {0}
     for i, line in enumerate(lines):
@@ -560,6 +563,7 @@ def _sections(target: _Target, text: str, checkout: Path | None, now: datetime) 
         heading = _HEADING.match(line)
         if heading:
             headings[i] = heading.group(2)
+            heading_levels[i] = len(heading.group(1))
             bounds.add(i)
         stripped = line.strip()
         opened = _XML_OPEN.match(stripped)
@@ -632,6 +636,7 @@ def _sections(target: _Target, text: str, checkout: Path | None, now: datetime) 
                 size_bytes=len(raw_body.encode("utf-8")),
                 body=body,
                 flags=tuple(flags),
+                level=heading_levels.get(start, 0) if start not in span_starts else 0,
             )
         )
     return tuple(out)

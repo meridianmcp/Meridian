@@ -26,6 +26,8 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
@@ -217,6 +219,17 @@ class InstructionsPanel(QWidget):
         filters.addWidget(self._search, 1)
 
         # The lower half is four panes you can drag to resize. Files and sections take the most room.
+        # The contents list shows the headings of the sections the table shows. Clicking one selects that section.
+        self._toc = QListWidget()
+        self._toc.setObjectName("instructions-toc")
+        self._toc.itemClicked.connect(lambda item: self._select_section(item))
+        sections_pane = QSplitter(Qt.Orientation.Horizontal)
+        sections_pane.setObjectName("instructions-sections-pane")
+        sections_pane.addWidget(self._toc)
+        sections_pane.addWidget(self._sections)
+        sections_pane.setStretchFactor(0, 1)
+        sections_pane.setStretchFactor(1, 3)
+
         flags_pane = QWidget()
         flags_column = QVBoxLayout(flags_pane)
         flags_column.setContentsMargins(0, 0, 0, 0)
@@ -224,7 +237,7 @@ class InstructionsPanel(QWidget):
         flags_column.addWidget(self._flags)
         panes = QSplitter(Qt.Orientation.Vertical)
         panes.setObjectName("instructions-panes")
-        for pane in (self._files, self._sections, self._detail, flags_pane):
+        for pane in (self._files, sections_pane, self._detail, flags_pane):
             panes.addWidget(pane)
         for index, stretch in enumerate((3, 4, 3, 1)):
             panes.setStretchFactor(index, stretch)
@@ -420,6 +433,13 @@ class InstructionsPanel(QWidget):
                 if column == 2:
                     item.setBackground(QBrush(QColor(LABEL_TINT[section.label])))
                 self._sections.setItem(row, column, item)
+        # The contents list follows the table: the headings of the visible sections, indented by level.
+        self._toc.clear()
+        for index, section in enumerate(visible):
+            if section.level:
+                entry = QListWidgetItem("    " * (section.level - 1) + section.title)
+                entry.setData(Qt.ItemDataRole.UserRole, index)
+                self._toc.addItem(entry)
         self._sections.blockSignals(False)
         self._sections.clearSelection()
         file = self._selected_file()
@@ -431,6 +451,12 @@ class InstructionsPanel(QWidget):
         else:
             self._detail.setPlainText("No section matches the filters.")
         self._on_section_selected()
+
+    def _select_section(self, item: QListWidgetItem) -> None:
+        """Select the table row of a contents entry. The row index is stored on the entry when the list is filled."""
+        row = item.data(Qt.ItemDataRole.UserRole)
+        if isinstance(row, int) and 0 <= row < self._sections.rowCount():
+            self._sections.selectRow(row)
 
     @Slot()
     def _on_section_selected(self) -> None:
