@@ -430,6 +430,13 @@ async def _run_session_keepalive_loop(db, app=None) -> None:
             await asyncio.sleep(SESSION_KEEPALIVE_INTERVAL_S)
             await _keepalive_connected_sessions(db)
             await _keepalive_tunnel_sessions(app)
+            # Batched Redis command counter: write the buffered counts once per
+            # tick. A no-op (no DB work) when nothing is buffered.
+            try:
+                from . import redis_bridge as _redis_bridge  # noqa: PLC0415
+                await _redis_bridge.flush_pending_redis_command_counts(db)
+            except Exception:  # noqa: BLE001 — a counter flush never breaks the loop
+                pass
             # 56cd8712 — release the semantic model if it has gone idle, so the
             # ~90MB isn't pinned on a quiet box after a single escalation. No-op
             # when semantic is off / no model loaded; import is lazy + guarded.
@@ -876,6 +883,12 @@ async def lifespan(app: FastAPI):
         watch_task.cancel()
         version_task.cancel()
         keepalive_task.cancel()
+        # Write buffered Redis command counts while the DB is still open.
+        try:
+            from . import redis_bridge as _redis_bridge  # noqa: PLC0415
+            await _redis_bridge.flush_pending_redis_command_counts(db)
+        except Exception:  # noqa: BLE001 — shutdown must not fail on a counter flush
+            pass
         try:
             await summary_task
         except (asyncio.CancelledError, Exception):  # noqa: BLE001

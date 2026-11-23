@@ -503,12 +503,14 @@ def test_under_budget_increments_shared_counter(monkeypatch):
             result = await get_or_fetch(_key(), _authority, tenant_id="t-under", db=db)
             assert result.outcome == "miss"
 
+            # Commands are buffered in process; flush writes them to the row.
+            # GET (miss) + SET (exact) + SET (latest pointer) = 3 commands.
+            assert await redis_bridge.flush_pending_redis_command_counts(db) == 3
             async with db.execute(
                 "SELECT redis_commands_used FROM tenants WHERE id = ?", ("t-under",)
             ) as cur:
                 row = await cur.fetchone()
             used = row["redis_commands_used"] if isinstance(row, dict) else row[0]
-            # GET (miss) + SET (exact) + SET (latest pointer) = 3 commands.
             assert int(used) == 13
         finally:
             await db.close()
