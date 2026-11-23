@@ -48,6 +48,8 @@ from meridian_desktop.instruction_sources import (
     RuleFileRefused,
     Section,
     Snapshot,
+    list_backups,
+    read_backup,
     read_rule_file,
     write_rule_file,
 )
@@ -66,6 +68,7 @@ FAILED_TEXT = "The instruction files could not be read ({})."
 NO_CHECKOUT_TEXT = "No Meridian checkout is set in Settings, so only the global files are read."
 FILE_COLUMNS = ("File", "Loaded by", "Checked in", "Size", "Flags")
 SAVE_TEXT = "Save"
+LOAD_BACKUP_TEXT = "Load into editor"
 REVERT_TEXT = "Revert"
 BACK_TEXT = "Back to reading"
 EDIT_TEXT = "Edit this file"
@@ -232,9 +235,17 @@ class InstructionsPanel(QWidget):
         self._back = QPushButton(BACK_TEXT)
         self._back.setObjectName("instructions-back")
         self._back.clicked.connect(lambda _checked=False: self._on_back_clicked())
+        self._backups = QComboBox()
+        self._backups.setObjectName("instructions-backups")
+        self._load_backup = QPushButton(LOAD_BACKUP_TEXT)
+        self._load_backup.setObjectName("instructions-load-backup")
+        self._load_backup.setEnabled(False)
+        self._load_backup.clicked.connect(lambda _checked=False: self._on_load_backup_clicked())
         editor_buttons = QHBoxLayout()
         editor_buttons.addWidget(self._save)
         editor_buttons.addWidget(self._revert)
+        editor_buttons.addWidget(self._backups, 1)
+        editor_buttons.addWidget(self._load_backup)
         editor_buttons.addStretch(1)
         editor_buttons.addWidget(self._back)
         editor_page = QWidget()
@@ -570,6 +581,7 @@ class InstructionsPanel(QWidget):
         self._save.setEnabled(self._backup_dir is not None)
         self._revert.setEnabled(False)
         self._editor_status.setText(f"Editing {file.name}. Nothing is saved until you press Save.")
+        self._fill_backups()
         self._text_stack.setCurrentIndex(1)
 
     @Slot()
@@ -602,7 +614,36 @@ class InstructionsPanel(QWidget):
         self._original = self._editor.toPlainText()
         self._revert.setEnabled(False)
         self._editor_status.setText(SAVED_TEXT)
+        self._fill_backups()
         self.refresh()
+
+    def _fill_backups(self) -> None:
+        """The backups kept for the file being edited, newest first. The picker only fills the editor; Save writes."""
+        self._backups.clear()
+        if self._editing_location is None or self._backup_dir is None:
+            self._load_backup.setEnabled(False)
+            return
+        for backup in list_backups(self._editing_location, self._backup_dir):
+            self._backups.addItem(backup.name, str(backup))
+        self._load_backup.setEnabled(self._backups.count() > 0)
+
+    @Slot()
+    def _on_load_backup_clicked(self) -> None:
+        if self._editing_location is None or self._backup_dir is None or self._backups.currentData() is None:
+            return
+        if self._has_unsaved():
+            self._editor_status.setText("Save or Revert the open file first. Nothing was discarded.")
+            return
+        try:
+            text = read_backup(Path(self._backups.currentData()), self._editing_location, self._backup_dir)
+        except RuleFileRefused as exc:
+            self._editor_status.setText(str(exc))
+            return
+        self._editor.setPlainText(text)
+        self._editor_status.setText(
+            "Loaded an earlier version into the editor. Nothing is written until you press Save, and Save keeps the "
+            "current text in a backup first."
+        )
 
     @Slot()
     def _on_revert_clicked(self) -> None:

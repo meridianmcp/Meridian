@@ -1,4 +1,6 @@
 @AGENTS.md
+@docs/agents/handoff-trust.md
+@docs/agents/meridian-guard.md
 
 ---
 <!-- MERIDIAN STATE — auto-generated, do not edit below -->
