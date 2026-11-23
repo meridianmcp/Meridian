@@ -18,3 +18,5 @@ tools/meridian_fallbacks/*.py text eol=lf
 tools/meridian_fallbacks/capability_manifest.json text eol=lf
 /meridian/static/dashboard.bundle.js -text
 /meridian/static/asset-manifest.json -text
+/extensions/meridian-outputs/scripts/setup_pi_search.sh text eol=lf
+/extensions/meridian-outputs/scripts/pi_setup/* text eol=lf
