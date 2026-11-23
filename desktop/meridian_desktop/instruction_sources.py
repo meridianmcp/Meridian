@@ -18,6 +18,7 @@ value that looks like a secret is shown redacted.
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -280,6 +281,92 @@ def discover_checkouts(
                 continue
             stack.append((child, depth + 1))
     return tuple(sorted(found.values(), key=lambda path: str(path).lower()))
+
+
+SESSION_HEAD_BYTES = 64 * 1024
+SESSION_LIMIT = 200
+
+
+def session_checkouts(claude_projects: Path, codex_sessions: Path, *, limit: int = SESSION_LIMIT) -> tuple[Path, ...]:
+    """The checkouts that Claude Code and Codex sessions ran in, most recently used first.
+
+    A session transcript records the folder it ran in. This reads the newest ``limit`` transcripts, and from each one only
+    its first records, to find that folder. Nothing else in a transcript is kept or returned. A folder counts when it is
+    a checkout with a rules file, and when no part of its path is in SKIP_DIR_NAMES.
+    """
+    candidates: list[tuple[float, Path]] = []
+    for folder in _child_dirs(claude_projects):
+        newest = _newest_transcript(folder)
+        if newest is not None:
+            candidates.append(newest)
+    candidates.extend(_codex_transcripts(codex_sessions))
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    found: dict[str, Path] = {}
+    for _mtime, transcript in candidates[:limit]:
+        recorded = _recorded_folder(transcript)
+        if not recorded:
+            continue
+        path = Path(recorded)
+        if str(path) in found or any(part in SKIP_DIR_NAMES for part in path.parts):
+            continue
+        try:
+            usable = path.is_dir() and not path.is_symlink() and _is_checkout(path)
+        except OSError:
+            usable = False
+        if usable:
+            found[str(path)] = path
+    return tuple(found.values())
+
+
+def _child_dirs(root: Path) -> list[Path]:
+    try:
+        return [path for path in root.iterdir() if path.is_dir() and not path.is_symlink()]
+    except OSError:
+        return []
+
+
+def _newest_transcript(folder: Path) -> tuple[float, Path] | None:
+    try:
+        files = [path for path in folder.glob("*.jsonl") if path.is_file()]
+        if not files:
+            return None
+        newest = max(files, key=lambda path: path.stat().st_mtime)
+        return newest.stat().st_mtime, newest
+    except OSError:
+        return None
+
+
+def _codex_transcripts(root: Path) -> list[tuple[float, Path]]:
+    try:
+        files = list(root.rglob("rollout-*.jsonl")) if root.is_dir() else []
+        return [(path.stat().st_mtime, path) for path in files if path.is_file()]
+    except OSError:
+        return []
+
+
+def _recorded_folder(transcript: Path) -> str | None:
+    """The folder a session recorded, from the first records. Claude Code writes ``cwd`` on a record; Codex writes it on
+    the session's first record, under ``payload``. Nothing else is read out."""
+    try:
+        with transcript.open("rb") as handle:
+            head = handle.read(SESSION_HEAD_BYTES)
+    except OSError:
+        return None
+    for line in head.split(b"\n")[:50]:
+        if b'"cwd"' not in line:
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        payload = record.get("payload")
+        options = (record.get("cwd"), payload.get("cwd") if isinstance(payload, dict) else None)
+        for value in options:
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return None
 
 
 def _is_checkout(folder: Path) -> bool:
