@@ -27,7 +27,7 @@ NOTE_TEXT = (
     "column. Nothing on this page is written."
 )
 HOOK_COLUMNS = ("Source", "Event", "Matcher", "Type", "Command")
-SETTING_COLUMNS = ("Setting", "Default")
+SETTING_COLUMNS = ("Setting", "Default", "Used in")
 
 
 def _table(name: str, columns: tuple[str, ...]) -> QTableWidget:
@@ -83,6 +83,7 @@ class ConfigPanel(QWidget):
             self._setting_table.insertRow(index)
             self._setting_table.setItem(index, 0, QTableWidgetItem(row.name))
             self._setting_table.setItem(index, 1, QTableWidgetItem(row.default))
+            self._setting_table.setItem(index, 2, QTableWidgetItem(row.used_in))
 
     def refresh(self) -> None:
         rows, message = self._hooks()

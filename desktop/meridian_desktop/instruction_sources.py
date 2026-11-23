@@ -336,6 +336,34 @@ def default_backup_dir() -> Path:
     return root / "meridian" / "rule-backups"
 
 
+def _backup_key(location: str) -> str:
+    return hashlib.sha256(location.encode("utf-8")).hexdigest()[:10]
+
+
+def list_backups(location: str, backup_dir: Path) -> tuple[Path, ...]:
+    """The backups kept for one rule file, newest first. A file's backups are named by its key and its save time."""
+    key = _backup_key(location)
+    name = Path(location).name
+    if not backup_dir.is_dir():
+        return ()
+    found = [path for path in backup_dir.glob(f"{key}-{name}-*.bak") if path.is_file()]
+    return tuple(sorted(found, key=lambda path: path.name, reverse=True))
+
+
+def read_backup(backup: Path, location: str, backup_dir: Path) -> str:
+    """The text of one backup of a rule file. The backup must be one that list_backups gives for that file."""
+    if backup not in list_backups(location, backup_dir):
+        raise RuleFileRefused("That backup is not one kept for this file, so it was not opened.")
+    try:
+        if backup.stat().st_size > MAX_BYTES:
+            raise RuleFileRefused("That backup is over 256 KiB, so it was not opened.")
+        return backup.read_bytes().decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise RuleFileRefused("That backup is not valid UTF-8 text, so it was not opened.") from exc
+    except OSError as exc:
+        raise RuleFileRefused("That backup could not be read right now.") from exc
+
+
 def write_rule_file(location: str, text: str, editable: tuple[str, ...], backup_dir: Path, now: datetime) -> Path:
     """Save new text to one editable rule file.
 
@@ -350,7 +378,7 @@ def write_rule_file(location: str, text: str, editable: tuple[str, ...], backup_
     try:
         old = path.read_bytes()
         backup_dir.mkdir(parents=True, exist_ok=True)
-        key = hashlib.sha256(location.encode("utf-8")).hexdigest()[:10]
+        key = _backup_key(location)
         backup = backup_dir / f"{key}-{path.name}-{now.strftime('%Y%m%dT%H%M%SZ')}.bak"
         backup.write_bytes(old)
         temp.write_bytes(encoded)
