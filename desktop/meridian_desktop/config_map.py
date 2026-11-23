@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,10 +35,35 @@ class HookRow:
 class SettingRow:
     name: str
     default: str
+    used_in: str
 
 
-def setting_rows() -> tuple[SettingRow, ...]:
-    """Every field of the Settings class, with its default. No current value is read."""
+PACKAGE_ROOT = Path(__file__).resolve().parent
+# The settings class itself, and this module, name every setting, so they are not counted as a place that uses one.
+_NOT_COUNTED = frozenset({"settings_store.py", "config_map.py"})
+
+
+def setting_usage(package_root: Path = PACKAGE_ROOT) -> dict[str, tuple[str, ...]]:
+    """For each setting, the package files that read or write it: an attribute access, or a keyword argument of that name.
+
+    It is a text scan of the package, so a common name can match more files than really use it. It is rebuilt from the
+    code each time, so it is never a list someone has to keep up to date.
+    """
+    sources: list[tuple[str, str]] = []
+    for path in sorted(package_root.rglob("*.py")):
+        if path.name in _NOT_COUNTED:
+            continue
+        sources.append((path.relative_to(package_root).as_posix(), path.read_text(encoding="utf-8", errors="replace")))
+    usage: dict[str, tuple[str, ...]] = {}
+    for field in dataclasses.fields(Settings):
+        pattern = re.compile(rf"\.{field.name}\b|\b{field.name}=")
+        usage[field.name] = tuple(rel for rel, text in sources if pattern.search(text))
+    return usage
+
+
+def setting_rows(usage: dict[str, tuple[str, ...]] | None = None) -> tuple[SettingRow, ...]:
+    """Every field of the Settings class, with its default and the files that use it. No current value is read."""
+    where = usage if usage is not None else setting_usage()
     rows: list[SettingRow] = []
     for field in dataclasses.fields(Settings):
         if field.default is not dataclasses.MISSING:
@@ -46,7 +72,7 @@ def setting_rows() -> tuple[SettingRow, ...]:
             default = repr(field.default_factory())  # type: ignore[misc]
         else:
             default = ""
-        rows.append(SettingRow(field.name, default))
+        rows.append(SettingRow(field.name, default, ", ".join(where.get(field.name, ())) or "not found in the code"))
     return tuple(rows)
 
 
@@ -81,4 +107,4 @@ def hook_rows(settings_file: Path, source: str) -> tuple[tuple[HookRow, ...], st
     return tuple(rows), ""
 
 
-__all__ = ["HookRow", "SettingRow", "hook_rows", "setting_rows"]
+__all__ = ["HookRow", "SettingRow", "hook_rows", "setting_rows", "setting_usage"]
