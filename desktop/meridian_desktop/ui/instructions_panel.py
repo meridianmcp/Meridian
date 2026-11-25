@@ -62,7 +62,8 @@ INTRO_TEXT = (
     "things worth a look. Read-only: no file is edited, and nothing is sent anywhere."
 )
 REFRESH_TEXT = "Refresh"
-WAITING_TEXT = "Press Refresh to read the instruction files. Nothing is edited."
+PANE_MIN_HEIGHT = 200
+WAITING_TEXT ="Press Refresh to read the instruction files. Nothing is edited."
 CHECKING_TEXT = "Reading the instruction files. Nothing is edited."
 FAILED_TEXT = "The instruction files could not be read ({})."
 NO_CHECKOUT_TEXT = "No Meridian checkout is set in Settings, so only the global files are read."
@@ -312,6 +313,8 @@ class InstructionsPanel(QWidget):
         panes = QSplitter(Qt.Orientation.Vertical)
         panes.setObjectName("instructions-panes")
         for pane in (self._files, sections_pane, self._text_stack, flags_pane):
+            # Each pane keeps a usable height. The tab's scroll area then scrolls the page, instead of squeezing the panes.
+            pane.setMinimumHeight(PANE_MIN_HEIGHT)
             panes.addWidget(pane)
         for index, stretch in enumerate((3, 4, 3, 1)):
             panes.setStretchFactor(index, stretch)
