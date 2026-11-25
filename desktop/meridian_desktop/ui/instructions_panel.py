@@ -18,7 +18,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
-from PySide6.QtCore import QRunnable, QThreadPool, Qt, QTimer, Slot
+from PySide6.QtCore import QRunnable, QThreadPool, Qt, Slot
 from PySide6.QtGui import QBrush, QColor, QShowEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -66,7 +66,7 @@ INTRO_TEXT = (
 )
 REFRESH_TEXT = "Refresh"
 # The minimum height of each main pane. The page scrolls below it, so a short window never squeezes a pane.
-PANE_MIN_HEIGHT = 320
+PANE_MIN_HEIGHT = 200
 CREATE_LOCAL_TEXT = "Create CLAUDE.local.md"
 NO_LOCAL_TEXT = (
     "This project has no CLAUDE.local.md yet. It holds your private notes for this project, and git ignores it. "
@@ -199,10 +199,6 @@ class InstructionsPanel(QWidget):
         self._files.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._files.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         _fit_columns(self._files)
-        # A narrow sidebar: the file name and its flags. The other columns stay in the table, and show in the info line.
-        for column in (1, 2, 3):
-            self._files.setColumnHidden(column, True)
-        self._files.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self._files.itemSelectionChanged.connect(self._on_file_selected)
         enable_table_copy(self._files)
 
@@ -325,9 +321,8 @@ class InstructionsPanel(QWidget):
         filters.addWidget(self._flagged_only)
         filters.addWidget(self._search, 1)
 
-        # Three panes side by side, like an editor: the file sidebar, the sections of the file, and the text.
-        # Flags sit under the sidebar. Each pane can be dragged. The contents list shows the headings of the
-        # sections the table shows, and clicking one selects that section.
+        # The lower half is four panes stacked, each one you can drag to resize. Files and sections take the most room.
+        # The contents list shows the headings of the sections the table shows. Clicking one selects that section.
         self._toc = QListWidget()
         self._toc.setObjectName("instructions-toc")
         self._toc.itemClicked.connect(lambda item: self._select_section(item))
@@ -336,20 +331,15 @@ class InstructionsPanel(QWidget):
         sections_pane.addWidget(self._toc)
         sections_pane.addWidget(self._sections)
         sections_pane.setStretchFactor(0, 1)
-        sections_pane.setStretchFactor(1, 4)
+        sections_pane.setStretchFactor(1, 3)
 
         flags_pane = QWidget()
         flags_column = QVBoxLayout(flags_pane)
         flags_column.setContentsMargins(0, 0, 0, 0)
         flags_column.addWidget(self._flags_heading)
         flags_column.addWidget(self._flags)
-        sidebar = QSplitter(Qt.Orientation.Vertical)
-        sidebar.setObjectName("instructions-sidebar")
-        sidebar.addWidget(self._files)
-        sidebar.addWidget(flags_pane)
-        sidebar.setStretchFactor(0, 3)
-        sidebar.setStretchFactor(1, 1)
 
+        # The file's loaded-by line and its Create button sit above its text.
         reading = QWidget()
         reading_column = QVBoxLayout(reading)
         reading_column.setContentsMargins(0, 0, 0, 0)
@@ -357,19 +347,14 @@ class InstructionsPanel(QWidget):
         reading_column.addWidget(self._create_local)
         reading_column.addWidget(self._text_stack, 1)
 
-        panes = QSplitter(Qt.Orientation.Horizontal)
+        panes = QSplitter(Qt.Orientation.Vertical)
         panes.setObjectName("instructions-panes")
-        for pane in (sidebar, sections_pane, reading):
+        for pane in (self._files, sections_pane, reading, flags_pane):
             # Each pane keeps a usable height. The tab's scroll area then scrolls the page, instead of squeezing the panes.
             pane.setMinimumHeight(PANE_MIN_HEIGHT)
             panes.addWidget(pane)
-        # Widths by stretch, so they follow the window: sidebar 2, sections 4, text 3. The sections table is the widest pane,
-        # so each subsection heading fits. A fixed size is not used, because the splitter overrides it on first show.
-        for index, stretch in enumerate((2, 4, 3)):
+        for index, stretch in enumerate((3, 4, 3, 1)):
             panes.setStretchFactor(index, stretch)
-        self._panes = panes
-        self._sections_pane = sections_pane
-        self._pane_sizes_set = False
 
         layout = QVBoxLayout(self)
         layout.addLayout(top)
@@ -752,20 +737,6 @@ class InstructionsPanel(QWidget):
         if not self._read_once:
             self._read_once = True
             self.refresh()
-        # The splitter sizes its panes from their contents on first show, which makes the text pane too wide. So the
-        # first widths are set once the layout has run: sidebar 20%, sections 42%, text 38%, and the contents list 20% of that.
-        QTimer.singleShot(0, self._apply_pane_sizes)
-
-    def _apply_pane_sizes(self) -> None:
-        if self._pane_sizes_set:
-            return
-        total = self._panes.width()
-        if total <= 0:
-            return
-        self._pane_sizes_set = True
-        sections = int(total * 0.42)
-        self._panes.setSizes([int(total * 0.2), sections, total - int(total * 0.2) - sections])
-        self._sections_pane.setSizes([int(sections * 0.2), sections - int(sections * 0.2)])
 
 
 def _fit_columns(table: QTableWidget) -> None:
