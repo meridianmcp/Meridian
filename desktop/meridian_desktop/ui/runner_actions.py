@@ -155,12 +155,15 @@ class RunnerActions(QObject):
         locate: LocateFn | None = None,
         choose_folder: FolderChooser | None = None,
         spawn: Callable[..., Any] | None = None,
+        server_environment: Callable[[], Any] | None = None,
     ) -> None:
         super().__init__()
         self._store = store
         self._log_path = log_path
         # The process runner the default controls use. None means subprocess.run. Tests pass a fake.
         self._spawn = spawn
+        # The environment a local server start runs with. The desktop passes the named keys here (server_keys.py).
+        self._server_environment = server_environment
         # Set by the window that owns these controls. See set_on_started.
         self._on_started: Callable[[int, str], None] | None = None
         self._make_control = make_control if make_control is not None else self._default_control
@@ -190,8 +193,8 @@ class RunnerActions(QObject):
 
     def _default_control(self, python: str, cwd: str) -> RunnerControl:
         if self._spawn is None:
-            return RunnerControl(python, cwd, log_path=self._log())
-        return RunnerControl(python, cwd, spawn=self._spawn, log_path=self._log())
+            return RunnerControl(python, cwd, log_path=self._log(), environment=self._server_environment)
+        return RunnerControl(python, cwd, spawn=self._spawn, log_path=self._log(), environment=self._server_environment)
 
     @property
     def locating(self) -> bool:

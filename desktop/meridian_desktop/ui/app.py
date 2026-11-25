@@ -24,6 +24,7 @@ from meridian_desktop import custom_connectors, install, local_cache, token_stor
 from meridian_desktop.desktop_log import start_desktop_log
 from meridian_desktop.restart_check import RestartWatch
 from meridian_desktop.secret_store import KeyringSecretStore
+from meridian_desktop.server_keys import server_key_environment
 from meridian_desktop.settings_store import SettingsStore
 from meridian_desktop.tray import MeridianTray
 from meridian_desktop.ui.first_run import needs_first_run, run_first_run
@@ -131,7 +132,7 @@ def main(argv: list[str] | None = None, *, settings_path: Path | None = None, fi
     # passes no transport and no install folder, so it makes no request and stages nothing. The window still honours
     # the check_updates setting.
     # One set of runner controls is shared by every tab that starts or stops a runner, so one core search serves them all.
-    actions = RunnerActions(store)
+    actions = RunnerActions(store, server_environment=lambda: server_key_environment(KeyringSecretStore()))
     window = MainWindow(
         store,
         update_transport=None if smoke else updater.urllib_transport,
