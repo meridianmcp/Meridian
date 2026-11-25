@@ -35,7 +35,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -328,10 +328,13 @@ class RunnerControl:
         log_path: Path | None = None,
         clock: Callable[[], dt.datetime] = _utc_now,
         on_started: Callable[[int, str], None] | None = None,
+        environment: Callable[[], Mapping[str, str]] | None = None,
     ) -> None:
         self._python = python or ""
         self._cwd = cwd or ""
         self._spawn = spawn
+        # The environment a local start runs the server with (server_keys.py). None means the start inherits this process's.
+        self._environment = environment
         self._log_path = log_path
         self._clock = clock
         # Called with (pid, core checkout) when a local start is confirmed with a pid. The restart notice watches it.
@@ -374,6 +377,10 @@ class RunnerControl:
             argv = build_argv(self._python, subcommand, scope)
         except RunnerRefused:
             return ControlResult(subcommand, scope, REFUSED, REFUSED_MESSAGE)
+        # Only a local start gets an environment: the named keys the server reads from it. Nothing else does.
+        extra: dict[str, Any] = {}
+        if subcommand == START and scope == SCOPE_LOCAL and self._environment is not None:
+            extra["env"] = dict(self._environment())
         try:
             completed = self._spawn(
                 argv,
@@ -383,6 +390,7 @@ class RunnerControl:
                 timeout=TIMEOUTS[subcommand],
                 cwd=self._cwd,
                 creationflags=_NO_WINDOW,
+                **extra,
             )
         except subprocess.TimeoutExpired:
             message = TIMEOUT_MESSAGE.format(
