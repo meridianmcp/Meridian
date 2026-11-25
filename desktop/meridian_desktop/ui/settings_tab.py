@@ -75,6 +75,7 @@ from meridian_desktop.ui.logs_page import LogsPage
 from meridian_desktop.ui.runner_actions import RunnerActions
 from meridian_desktop.ui.runner_section import RunnerSection
 from meridian_desktop.ui.connections_section import CONNECTIONS_TITLE, ConnectionsSection
+from meridian_desktop.ui.remote_servers_section import REMOTE_SERVERS_TITLE, RemoteServersSection
 from meridian_desktop.ui.settings_group import CollapsibleGroup
 from meridian_desktop.ui.tools_panel import ToolsPanel
 from meridian_desktop.ui.tools_section import TOOLS_TITLE, ToolsSection
@@ -363,7 +364,7 @@ class _SignInJob(QRunnable):
 
 
 class SettingsTab(QWidget):
-    """The Settings groups: connection, local server and startup, client setup, MCP tools, connections, GPU hosts and diagnostics.
+    """The Settings groups: connection, local server and startup, client setup, MCP tools, connections, remote servers, GPU hosts and diagnostics.
 
     The keys are a tab of their own (ui/keys_tab.py), so this tab holds none of them.
     """
@@ -433,6 +434,7 @@ class SettingsTab(QWidget):
         column.addWidget(self._build_client_setup(content))
         column.addWidget(self._build_tools(content))
         column.addWidget(self._build_connections(content))
+        column.addWidget(self._build_remote_servers(content))
         column.addWidget(self._build_gpu_hosts(content))
         column.addWidget(self._build_limits(content))
         column.addWidget(self._build_diagnostics(content))
@@ -577,6 +579,13 @@ class SettingsTab(QWidget):
         group.add_widget(self._connections)
         return group
 
+    def _build_remote_servers(self, parent: QWidget) -> CollapsibleGroup:
+        group = CollapsibleGroup("remote-servers", REMOTE_SERVERS_TITLE, parent, expanded=False)
+        # The servers the owner checks, syncs and sets up over ssh. The block reads its saved list on refresh.
+        self._remote_servers = RemoteServersSection(self._store, group.body())
+        group.add_widget(self._remote_servers)
+        return group
+
     def _build_gpu_hosts(self, parent: QWidget) -> CollapsibleGroup:
         """The SSH host names the GPUs tab reads. Only names are saved. The tab reads them once per refresh."""
         group = CollapsibleGroup("gpu-hosts", GPU_HOSTS_TITLE, parent, expanded=False)
@@ -658,6 +667,7 @@ class SettingsTab(QWidget):
         self._runner.refresh_flags()
         self._tools.refresh()
         self._connections.refresh()
+        self._remote_servers.refresh()
         self._limits.refresh()
         self._settings_file.setText(SETTINGS_FILE_TEXT.format(path=self._store.path))
         _set_message(self._load_warning, LOAD_WARNING_TEXT.format(warning=result.warning) if result.warning else "")
