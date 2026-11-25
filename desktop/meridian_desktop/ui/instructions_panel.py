@@ -1,10 +1,11 @@
 """The Instructions tab: the AI instruction files this computer reads, split into parts, each labelled with who writes it.
 
-It shows what meridian_desktop.instruction_sources.load_snapshot returns. Each file is one row. Selecting a file lists its
-sections, and selecting a section shows its text, with any secret-shaped value already redacted. Flags are listed below.
-Filters narrow the section list by label, by the Meridian tag, to flagged sections, or by heading text.
+It shows what meridian_desktop.instruction_sources.load_snapshot returns. Each file is one row in a sidebar. Selecting a file
+lists its sections, and selecting a section shows its text, with any secret-shaped value already redacted. Flags sit under
+the sidebar. Filters narrow the section list by label, by the Meridian tag, to flagged sections, or by heading text.
 
-The tab only reads. No file is edited, created or deleted, and nothing is sent anywhere.
+Nothing is deleted, and nothing is sent anywhere. A file changes only when the owner presses Save, or Create for a project's
+missing CLAUDE.local.md, which makes an empty starter file and never overwrites one.
 
 Each read runs on the thread pool through the injected provider, so the window stays responsive. The tab reads once when
 it is first shown, and again each time Refresh is pressed. A second press while a read is running does nothing. The
@@ -17,7 +18,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
-from PySide6.QtCore import QRunnable, QThreadPool, Qt, Slot
+from PySide6.QtCore import QRunnable, QThreadPool, Qt, QTimer, Slot
 from PySide6.QtGui import QBrush, QColor, QShowEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -43,11 +44,13 @@ from PySide6.QtWidgets import (
 from meridian_desktop.instruction_sources import (
     LABEL_GLOSS,
     LABEL_TEXT,
+    LOCAL_RULE_NAME,
     Flag,
     Label,
     RuleFileRefused,
     Section,
     Snapshot,
+    create_local_rule_file,
     list_backups,
     read_backup,
     read_rule_file,
@@ -62,7 +65,15 @@ INTRO_TEXT = (
     "things worth a look. Read-only: no file is edited, and nothing is sent anywhere."
 )
 REFRESH_TEXT = "Refresh"
-PANE_MIN_HEIGHT = 200
+# The minimum height of each main pane. The page scrolls below it, so a short window never squeezes a pane.
+PANE_MIN_HEIGHT = 320
+CREATE_LOCAL_TEXT = "Create CLAUDE.local.md"
+NO_LOCAL_TEXT = (
+    "This project has no CLAUDE.local.md yet. It holds your private notes for this project, and git ignores it. "
+    "Create an empty one with a short starter note; it opens straight away for editing."
+)
+CREATED_TEXT = "Created CLAUDE.local.md for this project. Nothing else was changed."
+MISSING_LOCAL_CELL = "not created"
 WAITING_TEXT ="Press Refresh to read the instruction files. Nothing is edited."
 CHECKING_TEXT = "Reading the instruction files. Nothing is edited."
 FAILED_TEXT = "The instruction files could not be read ({})."
@@ -135,6 +146,8 @@ class InstructionsPanel(QWidget):
         # The project the next read uses. None means the Meridian checkout saved in Settings.
         self._selected_checkout: str | None = None
         self._project_paths: tuple[str, ...] | None = None
+        # Set by Create: the next read opens the new file for editing, once it has been read.
+        self._open_after_refresh = False
 
         self._project = QComboBox()
         self._project.setObjectName("instructions-project")
@@ -161,6 +174,16 @@ class InstructionsPanel(QWidget):
         self._checkout.setTextFormat(Qt.TextFormat.PlainText)
         self._checkout.setWordWrap(True)
 
+        # Under the file name in the reading pane: who loads the file, whether git has it, and its size.
+        self._file_info = make_selectable(QLabel(""))
+        self._file_info.setObjectName("instructions-file-info")
+        self._file_info.setTextFormat(Qt.TextFormat.PlainText)
+        self._file_info.setWordWrap(True)
+        self._create_local = QPushButton(CREATE_LOCAL_TEXT)
+        self._create_local.setObjectName("instructions-create-local")
+        self._create_local.setVisible(False)
+        self._create_local.clicked.connect(lambda _checked=False: self._on_create_local_clicked())
+
         legend_lines = [f"{LABEL_TEXT[label]}: {LABEL_GLOSS[label]}" for label in Label]
         self._legend = make_selectable(QLabel("\n".join(legend_lines), self))
         self._legend.setObjectName("instructions-legend")
@@ -176,6 +199,10 @@ class InstructionsPanel(QWidget):
         self._files.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._files.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         _fit_columns(self._files)
+        # A narrow sidebar: the file name and its flags. The other columns stay in the table, and show in the info line.
+        for column in (1, 2, 3):
+            self._files.setColumnHidden(column, True)
+        self._files.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self._files.itemSelectionChanged.connect(self._on_file_selected)
         enable_table_copy(self._files)
 
@@ -209,6 +236,8 @@ class InstructionsPanel(QWidget):
         self._sections.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._sections.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         _fit_columns(self._sections)
+        # The section heading takes the spare width, so long headings are not cut off in a narrow pane.
+        self._sections.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self._sections.itemSelectionChanged.connect(self._on_section_selected)
         enable_table_copy(self._sections)
 
@@ -242,19 +271,22 @@ class InstructionsPanel(QWidget):
         self._load_backup.setObjectName("instructions-load-backup")
         self._load_backup.setEnabled(False)
         self._load_backup.clicked.connect(lambda _checked=False: self._on_load_backup_clicked())
+        # Two short rows, not one long one: a single row sets a minimum width that stops the text pane shrinking.
         editor_buttons = QHBoxLayout()
         editor_buttons.addWidget(self._save)
         editor_buttons.addWidget(self._revert)
-        editor_buttons.addWidget(self._backups, 1)
-        editor_buttons.addWidget(self._load_backup)
         editor_buttons.addStretch(1)
         editor_buttons.addWidget(self._back)
+        backup_row = QHBoxLayout()
+        backup_row.addWidget(self._backups, 1)
+        backup_row.addWidget(self._load_backup)
         editor_page = QWidget()
         editor_column = QVBoxLayout(editor_page)
         editor_column.setContentsMargins(0, 0, 0, 0)
         editor_column.addWidget(self._editor_status)
         editor_column.addWidget(self._editor, 1)
         editor_column.addLayout(editor_buttons)
+        editor_column.addLayout(backup_row)
         self._text_stack = QStackedWidget()
         self._text_stack.setObjectName("instructions-text-stack")
         self._text_stack.addWidget(self._detail)
@@ -293,8 +325,9 @@ class InstructionsPanel(QWidget):
         filters.addWidget(self._flagged_only)
         filters.addWidget(self._search, 1)
 
-        # The lower half is four panes you can drag to resize. Files and sections take the most room.
-        # The contents list shows the headings of the sections the table shows. Clicking one selects that section.
+        # Three panes side by side, like an editor: the file sidebar, the sections of the file, and the text.
+        # Flags sit under the sidebar. Each pane can be dragged. The contents list shows the headings of the
+        # sections the table shows, and clicking one selects that section.
         self._toc = QListWidget()
         self._toc.setObjectName("instructions-toc")
         self._toc.itemClicked.connect(lambda item: self._select_section(item))
@@ -303,21 +336,40 @@ class InstructionsPanel(QWidget):
         sections_pane.addWidget(self._toc)
         sections_pane.addWidget(self._sections)
         sections_pane.setStretchFactor(0, 1)
-        sections_pane.setStretchFactor(1, 3)
+        sections_pane.setStretchFactor(1, 4)
 
         flags_pane = QWidget()
         flags_column = QVBoxLayout(flags_pane)
         flags_column.setContentsMargins(0, 0, 0, 0)
         flags_column.addWidget(self._flags_heading)
         flags_column.addWidget(self._flags)
-        panes = QSplitter(Qt.Orientation.Vertical)
+        sidebar = QSplitter(Qt.Orientation.Vertical)
+        sidebar.setObjectName("instructions-sidebar")
+        sidebar.addWidget(self._files)
+        sidebar.addWidget(flags_pane)
+        sidebar.setStretchFactor(0, 3)
+        sidebar.setStretchFactor(1, 1)
+
+        reading = QWidget()
+        reading_column = QVBoxLayout(reading)
+        reading_column.setContentsMargins(0, 0, 0, 0)
+        reading_column.addWidget(self._file_info)
+        reading_column.addWidget(self._create_local)
+        reading_column.addWidget(self._text_stack, 1)
+
+        panes = QSplitter(Qt.Orientation.Horizontal)
         panes.setObjectName("instructions-panes")
-        for pane in (self._files, sections_pane, self._text_stack, flags_pane):
+        for pane in (sidebar, sections_pane, reading):
             # Each pane keeps a usable height. The tab's scroll area then scrolls the page, instead of squeezing the panes.
             pane.setMinimumHeight(PANE_MIN_HEIGHT)
             panes.addWidget(pane)
-        for index, stretch in enumerate((3, 4, 3, 1)):
+        # Widths by stretch, so they follow the window: sidebar 2, sections 4, text 3. The sections table is the widest pane,
+        # so each subsection heading fits. A fixed size is not used, because the splitter overrides it on first show.
+        for index, stretch in enumerate((2, 4, 3)):
             panes.setStretchFactor(index, stretch)
+        self._panes = panes
+        self._sections_pane = sections_pane
+        self._pane_sizes_set = False
 
         layout = QVBoxLayout(self)
         layout.addLayout(top)
@@ -420,7 +472,7 @@ class InstructionsPanel(QWidget):
                 file.loaded_by,
                 "Yes" if file.checked_in else "No (not in git)",
                 _size_text(file.size_bytes) if file.present else "not found",
-                str(flag_count) if flag_count else "",
+                str(flag_count) if flag_count else (MISSING_LOCAL_CELL if _is_missing_local(file) else ""),
             )
             for column, text in enumerate(cells):
                 item = QTableWidgetItem(text)
@@ -433,6 +485,11 @@ class InstructionsPanel(QWidget):
         if snapshot.files:
             self._files.selectRow(target_row)
         self._on_file_selected()
+        if self._open_after_refresh:
+            self._open_after_refresh = False
+            file = self._selected_file()
+            if file is not None and file.editable:
+                self._on_edit_clicked()
 
     def _show_codex(self, snapshot: Snapshot) -> None:
         kib = snapshot.codex_bytes / 1024
@@ -459,11 +516,24 @@ class InstructionsPanel(QWidget):
             self._sections.setRowCount(0)
             self._detail.setPlainText("")
             self._edit.setEnabled(False)
+            self._file_info.setText("")
+            self._create_local.setVisible(False)
             return
         index = rows[0].row()
         self._file_name = self._snapshot.files[index].name
         self._edit.setEnabled(self._snapshot.files[index].editable)
+        self._show_file_info(self._snapshot.files[index])
         self._fill_sections()
+
+    def _show_file_info(self, file) -> None:
+        """Who loads the selected file, whether git has it, its size, and, for a project with no local file, the Create button."""
+        where = f"Loaded by: {file.loaded_by}" if file.loaded_by else "Not loaded by a tool that reads it."
+        size = _size_text(file.size_bytes) if file.present else "not found"
+        self._file_info.setText(f"{where}\nChecked in: {'Yes' if file.checked_in else 'No (not in git)'}. Size: {size}.")
+        offer = _is_missing_local(file) and self._snapshot is not None and self._snapshot.checkout is not None
+        self._create_local.setVisible(offer)
+        if offer:
+            self._file_info.setText(f"{NO_LOCAL_TEXT}\n{where}")
 
     def _selected_file(self):
         if self._snapshot is None or self._file_name is None:
@@ -588,6 +658,21 @@ class InstructionsPanel(QWidget):
         self._text_stack.setCurrentIndex(1)
 
     @Slot()
+    def _on_create_local_clicked(self) -> None:
+        """Create the project's empty CLAUDE.local.md, then read again and open it for editing. Nothing is overwritten."""
+        file = self._selected_file()
+        if file is None or not _is_missing_local(file) or self._snapshot is None:
+            return
+        try:
+            create_local_rule_file(file.location, self._snapshot.checkout)
+        except RuleFileRefused as exc:
+            self._status.setText(str(exc))
+            return
+        self._status.setText(CREATED_TEXT)
+        self._open_after_refresh = True
+        self.refresh()
+
+    @Slot()
     def _on_editor_changed(self) -> None:
         if self._editing_location is None:
             return
@@ -667,6 +752,20 @@ class InstructionsPanel(QWidget):
         if not self._read_once:
             self._read_once = True
             self.refresh()
+        # The splitter sizes its panes from their contents on first show, which makes the text pane too wide. So the
+        # first widths are set once the layout has run: sidebar 20%, sections 42%, text 38%, and the contents list 20% of that.
+        QTimer.singleShot(0, self._apply_pane_sizes)
+
+    def _apply_pane_sizes(self) -> None:
+        if self._pane_sizes_set:
+            return
+        total = self._panes.width()
+        if total <= 0:
+            return
+        self._pane_sizes_set = True
+        sections = int(total * 0.42)
+        self._panes.setSizes([int(total * 0.2), sections, total - int(total * 0.2) - sections])
+        self._sections_pane.setSizes([int(sections * 0.2), sections - int(sections * 0.2)])
 
 
 def _fit_columns(table: QTableWidget) -> None:
@@ -674,6 +773,11 @@ def _fit_columns(table: QTableWidget) -> None:
     header = table.horizontalHeader()
     header.setStretchLastSection(False)
     header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+
+
+def _is_missing_local(file) -> bool:
+    """True for a project's CLAUDE.local.md that does not exist yet, which the tab can create."""
+    return file.name == LOCAL_RULE_NAME and not file.present
 
 
 def _size_text(size: int) -> str:

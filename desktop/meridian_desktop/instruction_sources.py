@@ -389,6 +389,37 @@ def write_rule_file(location: str, text: str, editable: tuple[str, ...], backup_
     return backup
 
 
+LOCAL_RULE_NAME = "CLAUDE.local.md"
+LOCAL_RULE_TEMPLATE = (
+    "# CLAUDE.local.md\n"
+    "\n"
+    "Private notes for this project. Claude reads this file in this project only, and git ignores it.\n"
+    "Put personal rules here, not in CLAUDE.md.\n"
+)
+
+
+def create_local_rule_file(location: str, checkout: str | None) -> Path:
+    """Create a project's empty CLAUDE.local.md with a short starter note. It never overwrites an existing file.
+
+    Only the CLAUDE.local.md directly inside the checkout the snapshot read can be created. Returns the new path.
+    """
+    path = Path(location)
+    if checkout is None or path.name != LOCAL_RULE_NAME or _path_key(str(path.parent)) != _path_key(checkout):
+        raise RuleFileRefused("Only this project's CLAUDE.local.md can be created here.")
+    if not Path(checkout).is_dir():
+        raise RuleFileRefused("The project folder is not there, so nothing was created.")
+    if path.exists() or path.is_symlink():
+        raise RuleFileRefused("This file already exists, so nothing was created.")
+    try:
+        with path.open("x", encoding="utf-8", newline="\n") as handle:
+            handle.write(LOCAL_RULE_TEMPLATE)
+    except FileExistsError as exc:
+        raise RuleFileRefused("This file already exists, so nothing was created.") from exc
+    except OSError as exc:
+        raise RuleFileRefused("The file could not be created, so nothing was written.") from exc
+    return path
+
+
 # ----------------------------------------------------------------------------- discovery
 
 PROJECT_RULE_NAMES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md")
