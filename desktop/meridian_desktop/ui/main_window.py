@@ -95,6 +95,8 @@ from meridian_desktop.ui.gpu_offers_panel import GpuOffersPanel
 from meridian_desktop.ui.home_tab import HomeDeps, HomeTab
 from meridian_desktop.ui.instructions_panel import InstructionsPanel
 from meridian_desktop.ui.config_panel import ConfigPanel
+from meridian_desktop.ui.skills_panel import SkillsPanel
+from meridian_desktop.skills import Skill, load_skills
 from meridian_desktop.config_map import HookRow, hook_rows
 from meridian_desktop.ui.keys_tab import KeysTab
 from meridian_desktop.ui.projects_tab import ProjectsTab, default_sources
@@ -391,6 +393,16 @@ def _saved_instructions(store: SettingsStore) -> Callable[[str | None], Snapshot
     return read
 
 
+def _saved_skills(store: SettingsStore) -> Callable[[], tuple[Skill, ...]]:
+    """The skills in the owner's folder and in the Meridian checkout saved in Settings. Read on each show. Nothing is written."""
+
+    def read() -> tuple[Skill, ...]:
+        saved = store.load().settings.core_checkout.strip()
+        return load_skills(Path.home(), Path(saved) if saved else None)
+
+    return read
+
+
 def _saved_hooks(store: SettingsStore) -> Callable[[], tuple[tuple[HookRow, ...], str]]:
     """The hooks of the global settings file and of the Meridian checkout saved in Settings. Read on each show.
 
@@ -505,6 +517,8 @@ class MainWindow(QMainWindow):
         )
         # The hooks read for the Hooks and settings view. It reads two small files, and nothing is written.
         self._hooks_read = _saved_hooks(self._store)
+        # The skills read for the Skills view. It reads the small SKILL.md front matter, and nothing is written.
+        self._skills_read = _saved_skills(self._store)
         # Each tunnel check takes the next number. A result with an older number is dropped.
         self._tunnel_generation = 0
         # A plain token that identifies this window's checks. A result carries it, so the window keeps only its own.
@@ -626,7 +640,7 @@ class MainWindow(QMainWindow):
             elif name == "Instructions":
                 # The AI instruction files, read-only. Nothing is read on build. The first show and Refresh read them.
                 # The panel has its own heading, so the scroll area keeps its lower part reachable, as Tunnel does.
-                # Two views of one page: the rule files, and the hooks and settings that stay read-only.
+                # Three views of one page: the rule files, the hooks and settings, and the skills. All read-only.
                 rules_tabs = QTabWidget(self.tabs)
                 rules_tabs.setObjectName("instructions-tabs")
                 rules_tabs.addTab(
@@ -634,6 +648,7 @@ class MainWindow(QMainWindow):
                     "Rules",
                 )
                 rules_tabs.addTab(ConfigPanel(self._hooks_read, parent=rules_tabs), "Hooks and settings")
+                rules_tabs.addTab(SkillsPanel(self._skills_read, parent=rules_tabs), "Skills")
                 page = _scroll_page(rules_tabs, self.tabs)
             elif name == "Keys":
                 # The RunPod card and one card per named key. Its RunPod probe runs when the tab is first shown.
