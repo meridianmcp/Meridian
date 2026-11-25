@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from PySide6.QtCore import QRunnable, QThreadPool, Qt, Slot
-from PySide6.QtGui import QBrush, QColor, QShowEvent
+from PySide6.QtGui import QShowEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -89,9 +89,6 @@ SAVED_TEXT = (
     "session to use the change."
 )
 SECTION_COLUMNS = ("Lines", "Section", "Label", "Meridian", "Size", "Flags")
-# A light tint per label, so the labels tell apart at a glance. The text keeps the default colour.
-_TINTS = ("#dbeafe", "#dcfce7", "#fef3c7", "#fce7f3", "#ede9fe", "#e5e7eb", "#ffedd5")
-LABEL_TINT: dict[Label, str] = {label: _TINTS[index % len(_TINTS)] for index, label in enumerate(Label)}
 ALL_LABELS = "All labels"
 SAVED_PROJECT_TEXT = "Saved Meridian checkout (Settings)"
 CODEX_CAP_TEXT = "{kib:.1f} of 32 KiB read by Codex (estimate)"
@@ -565,8 +562,6 @@ class InstructionsPanel(QWidget):
             for column, text in enumerate(cells):
                 item = QTableWidgetItem(text)
                 item.setToolTip(section.reason)
-                if column == 2:
-                    item.setBackground(QBrush(QColor(LABEL_TINT[section.label])))
                 self._sections.setItem(row, column, item)
         # The contents list follows the table: the headings of the visible sections, indented by level.
         self._toc.clear()
