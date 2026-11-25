@@ -18,14 +18,15 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
-from PySide6.QtCore import QRunnable, QThreadPool, Qt, Slot
-from PySide6.QtGui import QShowEvent
+from PySide6.QtCore import QRect, QRunnable, QSize, QThreadPool, Qt, Slot
+from PySide6.QtGui import QPainter, QPalette, QShowEvent, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -93,6 +94,113 @@ ALL_LABELS = "All labels"
 SAVED_PROJECT_TEXT = "Saved Meridian checkout (Settings)"
 CODEX_CAP_TEXT = "{kib:.1f} of 32 KiB read by Codex (estimate)"
 CODEX_OVER_TEXT = "{kib:.1f} KiB across the two AGENTS.md files, over the 32 KiB Codex cap (estimate)"
+# The text of a section is at most this many average characters wide. Past it the text stops widening and is centred.
+TEXT_MAX_CHARS = 110
+GUTTER_PADDING = 10
+ADD_SECTION_TEXT = "Add section"
+ADD_PROMPT_TEXT = "Heading for the new section. It is added at the end of the file, and nothing is saved until you press Save."
+ADDED_SECTION_TEXT = 'Added the section "{}" at the end. Nothing is saved until you press Save.'
+SECTION_TITLE_MAX = 120
+
+
+class _Gutter(QWidget):
+    """The line-number strip beside the editor. The editor paints it, because it needs the text's blocks."""
+
+    def __init__(self, editor: _NumberedEditor) -> None:
+        super().__init__(editor)
+        self._editor = editor
+
+    def sizeHint(self) -> QSize:
+        return QSize(self._editor.gutter_width(), 0)
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt's name
+        self._editor.paint_gutter(event)
+
+
+class _NumberedEditor(QPlainTextEdit):
+    """A plain-text editor with line numbers. The gutter widens by one digit when the file passes 9, 99, 999 lines and so on."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._gutter = _Gutter(self)
+        self.blockCountChanged.connect(lambda _count: self._reserve_gutter())
+        self.updateRequest.connect(self._on_update_request)
+        self._reserve_gutter()
+
+    def gutter_width(self) -> int:
+        digits = len(str(max(1, self.blockCount())))
+        return GUTTER_PADDING + self.fontMetrics().horizontalAdvance("9") * digits
+
+    def paint_gutter(self, event) -> None:
+        painter = QPainter(self._gutter)
+        try:
+            painter.fillRect(event.rect(), self.palette().color(QPalette.ColorRole.AlternateBase))
+            painter.setFont(self.font())
+            painter.setPen(self.palette().color(QPalette.ColorRole.PlaceholderText))
+            block = self.firstVisibleBlock()
+            number = block.blockNumber()
+            top = round(self.blockBoundingGeometry(block).translated(self.contentOffset()).top())
+            bottom = top + round(self.blockBoundingRect(block).height())
+            while block.isValid() and top <= event.rect().bottom():
+                if block.isVisible() and bottom >= event.rect().top():
+                    painter.drawText(
+                        0,
+                        top,
+                        self._gutter.width() - GUTTER_PADDING // 2,
+                        self.fontMetrics().height(),
+                        Qt.AlignmentFlag.AlignRight,
+                        str(number + 1),
+                    )
+                block = block.next()
+                top = bottom
+                bottom = top + round(self.blockBoundingRect(block).height())
+                number += 1
+        finally:
+            painter.end()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt's name
+        super().resizeEvent(event)
+        self._place_gutter()
+
+    def _reserve_gutter(self) -> None:
+        self.setViewportMargins(self.gutter_width(), 0, 0, 0)
+        self._place_gutter()
+
+    def _place_gutter(self) -> None:
+        area = self.contentsRect()
+        self._gutter.setGeometry(QRect(area.left(), area.top(), self.gutter_width(), area.height()))
+
+    def _on_update_request(self, rect: QRect, dy: int) -> None:
+        if dy:
+            self._gutter.scroll(0, dy)
+        else:
+            self._gutter.update(0, rect.y(), self._gutter.width(), rect.height())
+        if rect.contains(self.viewport().rect()):
+            self._reserve_gutter()
+
+
+class _CenteredColumn(QWidget):
+    """Holds one child at up to TEXT_MAX_CHARS wide and centres it. Wider windows leave the spare room at the sides."""
+
+    def __init__(self, child: QWidget, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._child = child
+        child.setParent(self)
+
+    def max_width(self) -> int:
+        return self.fontMetrics().horizontalAdvance("x") * TEXT_MAX_CHARS
+
+    def sizeHint(self) -> QSize:
+        return self._child.sizeHint()
+
+    def minimumSizeHint(self) -> QSize:
+        return self._child.minimumSizeHint()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt's name
+        super().resizeEvent(event)
+        width = min(self.width(), self.max_width())
+        left = max(0, (self.width() - width) // 2)
+        self._child.setGeometry(left, 0, width, self.height())
 
 
 class _ReadJob(QRunnable):
@@ -242,7 +350,7 @@ class InstructionsPanel(QWidget):
         enable_widget_copy(self._detail)
 
         # The editing page. The reading page and this one share a stack, so the pane keeps its place in the splitter.
-        self._editor = QPlainTextEdit()
+        self._editor = _NumberedEditor()
         self._editor.setObjectName("instructions-editor")
         self._editor.textChanged.connect(self._on_editor_changed)
         self._editor_status = make_selectable(QLabel(""))
@@ -264,10 +372,15 @@ class InstructionsPanel(QWidget):
         self._load_backup.setObjectName("instructions-load-backup")
         self._load_backup.setEnabled(False)
         self._load_backup.clicked.connect(lambda _checked=False: self._on_load_backup_clicked())
+        self._add_section = QPushButton(ADD_SECTION_TEXT)
+        self._add_section.setObjectName("instructions-add-section")
+        self._add_section.setEnabled(False)
+        self._add_section.clicked.connect(lambda _checked=False: self._on_add_section_clicked())
         # Two short rows, not one long one: a single row sets a minimum width that stops the text pane shrinking.
         editor_buttons = QHBoxLayout()
         editor_buttons.addWidget(self._save)
         editor_buttons.addWidget(self._revert)
+        editor_buttons.addWidget(self._add_section)
         editor_buttons.addStretch(1)
         editor_buttons.addWidget(self._back)
         backup_row = QHBoxLayout()
@@ -342,7 +455,8 @@ class InstructionsPanel(QWidget):
         reading_column.setContentsMargins(0, 0, 0, 0)
         reading_column.addWidget(self._file_info)
         reading_column.addWidget(self._create_local)
-        reading_column.addWidget(self._text_stack, 1)
+        # The text stays at a readable width: it widens with the window up to TEXT_MAX_CHARS, then stops and is centred.
+        reading_column.addWidget(_CenteredColumn(self._text_stack), 1)
 
         panes = QSplitter(Qt.Orientation.Vertical)
         panes.setObjectName("instructions-panes")
@@ -632,6 +746,7 @@ class InstructionsPanel(QWidget):
         # The editor keeps \n only. The original is compared in that form, so opening a file alone is not a change.
         self._original = self._editor.toPlainText()
         self._save.setEnabled(self._backup_dir is not None)
+        self._add_section.setEnabled(True)
         self._revert.setEnabled(False)
         self._editor_status.setText(f"Editing {file.name}. Nothing is saved until you press Save.")
         self._fill_backups()
@@ -714,6 +829,25 @@ class InstructionsPanel(QWidget):
         )
 
     @Slot()
+    def _on_add_section_clicked(self) -> None:
+        """Append a level-two heading at the end of the open text. Only the editor changes; Save writes the file."""
+        if self._editing_location is None:
+            return
+        title, accepted = QInputDialog.getText(self, ADD_SECTION_TEXT, ADD_PROMPT_TEXT)
+        if not accepted:
+            return
+        problem = section_title_error(title)
+        if problem is not None:
+            self._editor_status.setText(problem)
+            return
+        clean = clean_section_title(title)
+        self._editor.setPlainText(append_section_text(self._editor.toPlainText(), clean))
+        cursor = self._editor.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        self._editor.setTextCursor(cursor)
+        self._editor_status.setText(ADDED_SECTION_TEXT.format(clean))
+
+    @Slot()
     def _on_revert_clicked(self) -> None:
         self._editor.setPlainText(self._original)
 
@@ -723,6 +857,7 @@ class InstructionsPanel(QWidget):
             self._editor_status.setText("Save or Revert before going back. Nothing was discarded.")
             return
         self._editing_location = None
+        self._add_section.setEnabled(False)
         self._text_stack.setCurrentIndex(0)
 
     # ----------------------------------------------------------- events
@@ -732,6 +867,30 @@ class InstructionsPanel(QWidget):
         if not self._read_once:
             self._read_once = True
             self.refresh()
+
+
+def clean_section_title(title: str) -> str:
+    """The heading text without surrounding spaces or leading hash marks, so it cannot turn into a heading of another level."""
+    return title.strip().lstrip("#").strip()
+
+
+def section_title_error(title: str) -> str | None:
+    """Why a heading cannot be used, or None when it can."""
+    clean = clean_section_title(title)
+    if not clean:
+        return "Give the section a heading. Nothing was added."
+    if "\n" in clean or "\r" in clean:
+        return "A heading is one line. Nothing was added."
+    if len(clean) > SECTION_TITLE_MAX:
+        return f"A heading is at most {SECTION_TITLE_MAX} characters. Nothing was added."
+    return None
+
+
+def append_section_text(text: str, title: str) -> str:
+    """The text with a new level-two heading at its end, after a blank line. Empty text gives just the heading."""
+    heading = f"## {clean_section_title(title)}"
+    body = text.rstrip("\n")
+    return f"{body}\n\n{heading}\n\n" if body else f"{heading}\n\n"
 
 
 def _fit_columns(table: QTableWidget) -> None:
