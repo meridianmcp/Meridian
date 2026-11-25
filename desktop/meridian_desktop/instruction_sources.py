@@ -54,13 +54,16 @@ _STANDING = re.compile(
 )
 _SECRETS = (
     re.compile(r"\bsk_[A-Za-z0-9_\-]{12,}"),
-    re.compile(r"\bsk-[A-Za-z0-9]{20,}"),
+    # sk-proj-... and sk-ant-api03-... keys contain hyphens, so the body allows them.
+    re.compile(r"\bsk-[A-Za-z0-9_\-]{20,}"),
     re.compile(r"\bghp_[A-Za-z0-9]{20,}"),
+    re.compile(r"\bhf_[A-Za-z0-9]{30,}"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"(?i)\b(?:api[_-]?key|secret|password|token)\b[\"']?\s*[:=]\s*[\"']?([A-Za-z0-9_\-./+]{16,})"),
 )
-# A match that looks like a documented placeholder, such as sk_meridian_YOUR_TOKEN, is not a secret.
-_PLACEHOLDER = re.compile(r"YOUR|EXAMPLE|PLACEHOLDER|[<>{}]|x{4,}", re.IGNORECASE)
+# A match that looks like a documented placeholder, such as sk_meridian_YOUR_TOKEN, is not a secret. YOUR is matched only
+# as YOUR_ in capitals, so a real key such as sk_live_YourProdKey is still redacted.
+_PLACEHOLDER = re.compile(r"(?-i:YOUR_)|EXAMPLE|PLACEHOLDER|[<>{}]|x{4,}", re.IGNORECASE)
 
 
 class Label(StrEnum):
