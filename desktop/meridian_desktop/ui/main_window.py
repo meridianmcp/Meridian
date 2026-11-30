@@ -52,6 +52,8 @@ restarts anything.
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -76,6 +78,7 @@ from meridian_desktop.hosted_client import Transport
 from meridian_desktop.restart_check import RestartWatch
 from meridian_desktop.runner_client import RunnerClient, RunnerResult
 from meridian_desktop.secret_store import RUNPOD_ACCOUNT, RUNPOD_SERVICE, KeyringSecretStore, SecretStore
+from meridian_desktop.instruction_sources import Snapshot, discover_checkouts, load_snapshot, session_checkouts
 from meridian_desktop.settings_store import HOSTED_MODE, SettingsStore, SettingsUnreadable
 from meridian_desktop.tools_status import ToolsStatus, read_tools_status
 from meridian_desktop.tunnel_status import BAR_CHECKING_TEXT, DEPENDENCY_TEXT, bar_texts, read_tunnel_status
@@ -85,6 +88,7 @@ from meridian_desktop.ui.delivery import Delivered, shared_delivery
 from meridian_desktop.ui.gpu_jobs_panel import GpuJobsPanel
 from meridian_desktop.ui.gpu_offers_panel import GpuOffersPanel
 from meridian_desktop.ui.home_tab import HomeDeps, HomeTab
+from meridian_desktop.ui.instructions_panel import InstructionsPanel
 from meridian_desktop.ui.keys_tab import KeysTab
 from meridian_desktop.ui.projects_tab import ProjectsTab, default_sources
 from meridian_desktop.ui.restart_banner import RestartBanner
@@ -124,6 +128,7 @@ TAB_SPECS = (
     ("Tunnel", 8),
     ("Zotero", 8),
     ("LaTeX", 8),
+    ("Instructions", 9),
     ("Keys", 8),
     ("Settings", 2),
 )
@@ -362,6 +367,31 @@ def _saved_projects(store: SettingsStore, sources: DataSources) -> Callable[[], 
     return read
 
 
+def _saved_instructions(store: SettingsStore) -> Callable[[str | None], Snapshot]:
+    """The instruction files read now, for the project the panel picked.
+
+    ``checkout`` is the picked project's folder. None means the Meridian checkout saved in Settings. Each read also lists
+    the checkouts found under the Documents folder, plus the saved one, for the project picker. Runs on the worker thread.
+    It holds the store, not the window.
+    """
+
+    def read(checkout: str | None = None) -> Snapshot:
+        saved = store.load().settings.core_checkout.strip()
+        chosen = (checkout or saved).strip()
+        home = Path.home()
+        snapshot = load_snapshot(home, Path(chosen) if chosen else None, datetime.now(timezone.utc))
+        # The folders Claude Code and Codex sessions ran in, most recent first. Then the Documents scan, for a project no
+        # session has used yet. Then the saved checkout. Each folder is listed once, in that order.
+        ordered = [
+            *(str(path) for path in session_checkouts(home / ".claude" / "projects", home / ".codex" / "sessions")),
+            *(str(path) for path in discover_checkouts([home / "Documents"])),
+            *([saved] if saved else []),
+        ]
+        return replace(snapshot, projects=tuple(dict.fromkeys(ordered)))
+
+    return read
+
+
 def _saved_tools_status(store: SettingsStore, probe: Callable[[str], str]) -> Callable[[], ToolsStatus]:
     """One tools read, through the core Python and checkout saved in Settings. Runs on the worker thread.
 
@@ -416,6 +446,7 @@ class MainWindow(QMainWindow):
         record_apps_entry: updater.AppsEntryWriter | None = None,
         connection_transport: Transport | None = None,
         restart_watch: RestartWatch | None = None,
+        instructions_snapshot: Callable[[str | None], Snapshot] | None = None,
     ) -> None:
         super().__init__()
         self._store = settings_store if settings_store is not None else SettingsStore()
@@ -443,6 +474,11 @@ class MainWindow(QMainWindow):
         # the core Python and folder in Settings. It starts and stops nothing.
         self._tools_status_read = (
             tools_status if tools_status is not None else _saved_tools_status(self._store, self._sources.probe)
+        )
+        # The instruction files read (a no-argument callable that returns a Snapshot). Tests pass a fake. The app reads
+        # the global files and, when a Meridian checkout is set in Settings, that checkout's files. It edits nothing.
+        self._instructions_read = (
+            instructions_snapshot if instructions_snapshot is not None else _saved_instructions(self._store)
         )
         # Each tunnel check takes the next number. A result with an older number is dropped.
         self._tunnel_generation = 0
@@ -574,6 +610,10 @@ class MainWindow(QMainWindow):
             elif name == "LaTeX":
                 # The LaTeX engine probe is a tab of its own. It makes no request until the tab is first shown.
                 page = _page_with_label(LATEX_SECTION, LatexPanel(self._store, parent=self.tabs), self.tabs)
+            elif name == "Instructions":
+                # The AI instruction files, read-only. Nothing is read on build. The first show and Refresh read them.
+                # The panel has its own heading, so the scroll area keeps its lower part reachable, as Tunnel does.
+                page = _scroll_page(InstructionsPanel(self._instructions_read, parent=self.tabs), self.tabs)
             elif name == "Keys":
                 # The RunPod card and one card per named key. Its RunPod probe runs when the tab is first shown.
                 page = KeysTab(self._store, self._secrets, parent=self.tabs)
