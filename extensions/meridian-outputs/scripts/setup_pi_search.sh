@@ -91,11 +91,12 @@ run_pi() {
     done
     return 0
   fi
-  local out rc=0
+  local out rc=0 remote
   out="$(mktemp)"
+  # Staged under the home directory, not /tmp: some HPC systems restrict /tmp.
+  remote="mkdir -p \"\$HOME/.cache/meridian-setup\" && cat > \"\$HOME/.cache/meridian-setup/pi-$name.sh\" && bash \"\$HOME/.cache/meridian-setup/pi-$name.sh\"; rc=\$?; rm -f \"\$HOME/.cache/meridian-setup/pi-$name.sh\"; exit \$rc"
   { for f in "$@"; do tr -d '\r' < "$f"; done; } |
-    "$SSH" -o BatchMode=yes -o ConnectTimeout=15 "$HOST_ALIAS" \
-      "cat > /tmp/pi-$name.sh && bash /tmp/pi-$name.sh; rc=\$?; rm -f /tmp/pi-$name.sh; exit \$rc" \
+    "$SSH" -o BatchMode=yes -o ConnectTimeout=15 "$HOST_ALIAS" "$remote" \
       >"$out" 2>&1 || rc=$?
   sed 's/^/    /' "$out"
   rm -f "$out"

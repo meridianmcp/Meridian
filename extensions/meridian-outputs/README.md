@@ -45,6 +45,8 @@ On WSL, the Linux `ssh` often has no entry or key for the Pi. The bash launcher 
 
 The scripts are tested on a Pi that already has everything in place, and the WSL launcher is tested through the Windows client. A fresh Pi has not been run through either launcher end to end.
 
+Requirements: no root or sudo, anywhere. The bash launcher needs only ssh, tar, sed, grep, tr and mktemp on the machine you run it from. The claude CLI is needed only for the Claude Code entries; `--skip-pc-registration` leaves them out. On the Pi, the steps use the pixi Python rather than the system Python, and stage their scripts under `~/.cache/meridian-setup`. The Pi needs outbound internet for pixi (pixi.sh), conda-forge, PyPI, and GitHub (the codebase-memory release). A cluster without outbound access needs those mirrored first.
+
 ## Tools
 
 ### Search & indexing

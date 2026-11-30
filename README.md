@@ -25,6 +25,7 @@ works alongside built-in memory rather than replacing it.
 [![Server](https://img.shields.io/endpoint?url=https://usemeridian.us/status/server)](https://usemeridian.us)
 [![MCP Tools](https://img.shields.io/endpoint?url=https://usemeridian.us/status/tools)](https://docs.usemeridian.us/mcp-tools)
 [![Live Sessions](https://img.shields.io/endpoint?url=https://usemeridian.us/status/sessions)](https://usemeridian.us)
+[![mcptry](https://mcptry.com/badge/io.github.ajc3xc/meridian)](https://mcptry.com/servers/io.github.ajc3xc/meridian)
 
 ## Why Meridian
 

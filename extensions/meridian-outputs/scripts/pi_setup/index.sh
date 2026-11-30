@@ -4,7 +4,7 @@ set -eu
 step() { printf '== %s\n' "$1"; }
 
 step "codebase-memory index of the repository copy (several minutes)"
-python3 - <<'PY'
+"$HOME/meridian-outputs-py312/.pixi/envs/default/bin/python" - <<'PY'
 import json, os, subprocess
 binary = os.path.expanduser("~/cbm/x/codebase-memory-mcp")
 repo = os.path.expanduser("~/meridian-code-src")
