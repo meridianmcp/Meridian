@@ -2228,7 +2228,66 @@ def _ws_settings_key(tenant_id: str | None) -> str:
     return tenant_id or _WORKSPACE_SETTINGS_ID
 
 
+# Redis read-through for tenant workspace settings: read on most tool calls and
+# written rarely. Cached per tenant for _WORKSPACE_SETTINGS_CACHE_TTL_S, and
+# update_workspace_settings / set_manual_issue_screening_enabled drop the key
+# right after their write. Redis is shared, so the drop reaches every process.
+# Fail-open: a Redis fault or an exhausted budget reads the database directly.
+_WORKSPACE_SETTINGS_CACHE_TTL_S = 30
+
+
+def _workspace_settings_cache_key(tenant_id: str):
+    from ..profile_cache import NAMESPACE_WORKSPACE_SETTINGS, ProfileCacheKey  # noqa: PLC0415
+
+    return ProfileCacheKey(
+        namespace=NAMESPACE_WORKSPACE_SETTINGS,
+        scope_type="tenant",
+        scope_id=tenant_id,
+        profile_id="workspace_settings",
+        generation_key="v1",
+        schema_version=1,
+        resolver_version=1,
+    )
+
+
 async def get_workspace_settings(
+    db: aiosqlite.Connection, tenant_id: str | None = None
+) -> dict[str, Any]:
+    """Return the workspace-level settings (tenant-global defaults).
+
+    A tenant read goes through the Redis read-through cache (30 s TTL, dropped
+    on every write). A read with no tenant context always reads the database.
+    """
+    if tenant_id is None:
+        return await _get_workspace_settings_uncached(db, None)
+    from ..profile_cache import get_or_fetch  # noqa: PLC0415
+
+    async def _fetch():
+        return await _get_workspace_settings_uncached(db, tenant_id)
+
+    result = await get_or_fetch(
+        _workspace_settings_cache_key(tenant_id),
+        _fetch,
+        tenant_id=tenant_id,
+        db=db,
+        ttl_seconds=_WORKSPACE_SETTINGS_CACHE_TTL_S,
+    )
+    return result.value
+
+
+async def invalidate_workspace_settings_cache(tenant_id: str | None) -> None:
+    """Drop a tenant's cached workspace settings. Never raises."""
+    if tenant_id is None:
+        return
+    try:
+        from ..profile_cache import invalidate  # noqa: PLC0415
+
+        await invalidate(_workspace_settings_cache_key(tenant_id), tenant_id=tenant_id)
+    except Exception:  # noqa: BLE001 — a failed drop only leaves the 30 s TTL to expire
+        pass
+
+
+async def _get_workspace_settings_uncached(
     db: aiosqlite.Connection, tenant_id: str | None = None
 ) -> dict[str, Any]:
     """Return the workspace-level settings (tenant-global defaults).
@@ -2536,6 +2595,8 @@ async def update_workspace_settings(
             tuple(params),
         )
     await db.commit()
+    # Drop the cached copy before the read-back below, so the caller sees the write.
+    await invalidate_workspace_settings_cache(tenant_id)
     return await get_workspace_settings(db, tenant_id=tenant_id)
 
 
@@ -3098,6 +3159,7 @@ async def set_manual_issue_screening_enabled(
         (1 if enabled else 0, settings_key),
     )
     await db.commit()
+    await invalidate_workspace_settings_cache(tenant_id)
     await record_action_audit_event(
         db,
         "manual_issue_screening_enabled" if enabled else "manual_issue_screening_disabled",
