@@ -71,6 +71,28 @@ PLACEMENT_UNKNOWN_TEXT = (
 COLLECTION_KEY_TEXT = (
     "Nothing was saved. The project's Zotero collection key is not valid. Choose the collection again in the Zotero tab."
 )
+# Creating a collection (POST /v1/collections) shipped in the same bridge release as collection_keys (0.1.4, commit 0172bb7f),
+# so the same minimum version applies to it.
+COLLECTIONS_PATH = "/v1/collections"
+COLLECTION_NAME_CHARS = 200
+COLLECTION_NAME_EMPTY_TEXT = "Type a name for the new collection first. Nothing was created."
+COLLECTION_NAME_LONG_TEXT = f"The collection name is longer than {COLLECTION_NAME_CHARS} characters. Nothing was created."
+COLLECTION_NAME_CONTROL_TEXT = "The collection name has a line break or a control character. Nothing was created."
+COLLECTION_PARENT_TEXT = "The parent collection is not a valid Zotero key. Nothing was created."
+COLLECTION_CREATE_OLD_TEXT = (
+    "No collection was created. The Meridian Zotero bridge is older than 0.1.4, so it cannot create collections. "
+    "Update the bridge plugin, then try again."
+)
+COLLECTION_CREATE_UNKNOWN_TEXT = (
+    "No collection was created. The bridge did not say which version it is, so it cannot be checked for creating collections."
+)
+COLLECTION_CREATED_TEXT = "Created the collection '{}' in My Library."
+COLLECTION_UNKNOWN_TEXT = "The collection '{}' may or may not have been created. Check Zotero before you create it again."
+COLLECTION_NOTHING_TEXT = "No collection was created. {}"
+COLLECTION_NO_TOKEN_TEXT = (
+    "No collection was created. The Meridian Zotero bridge is off: its token file is missing or empty. No request was sent."
+)
+COLLECTION_REFUSED_TEXT = "Zotero refused it ({})."
 # A grant is stopped this long before its expiry, so a write cannot land on the edge of it.
 GRANT_MARGIN = dt.timedelta(seconds=30)
 _SAFE_CODE = re.compile(r"^[a-z][a-z_]{0,39}$")
@@ -242,6 +264,15 @@ class BridgeStatus:
     """Whether the bridge answers and accepts the token. ``message`` is fixed text for a person to read."""
 
     state: str
+    message: str
+
+
+@dataclass(frozen=True)
+class CollectionResult:
+    """What a create did. ``key`` is set only when the bridge confirmed the new collection."""
+
+    state: str
+    key: str | None
     message: str
 
 
@@ -657,8 +688,9 @@ def _can_file_into_collections(version: tuple[tuple[int, int, int], bool]) -> bo
     return numbers > PLACEMENT_MIN_PLUGIN_VERSION
 
 
-def _placement_problem(fetch: Transport, token: str) -> SaveResult | None:
-    """None when the bridge can file an item into a collection. Reads only: no grant is asked for and no item is written.
+def _version_refusal(fetch: Transport, token: str, old_text: str, unknown_text: str) -> tuple[str, str] | None:
+    """(state, message) when the bridge cannot do collection work because it is too old or does not say its version. None
+    when it can. Reads only: no grant is asked for and nothing is written.
 
     A status read that fails is reported as an unscoped save reports the same failure, so the message names the real
     problem. A reply that is not 200, or that names no usable version, is unknown and is refused.
@@ -668,16 +700,24 @@ def _placement_problem(fetch: Transport, token: str) -> SaveResult | None:
     except ZoteroError as exc:
         if exc.code == "timeout":
             # A status read never opens a grant, so the grant prompt warning in the grant timeout text does not apply.
-            return SaveResult(ERROR, 0, PLAIN_TIMEOUT_TEXT)
-        return SaveResult(BRIDGE_OFF if exc.code == "not_running" else ERROR, 0, exc.message)
+            return ERROR, PLAIN_TIMEOUT_TEXT
+        return (BRIDGE_OFF if exc.code == "not_running" else ERROR), exc.message
     if reply.status != 200:
-        return SaveResult(ERROR, 0, PLACEMENT_UNKNOWN_TEXT)
+        return ERROR, unknown_text
     version = _parse_version(_json_object(reply.body).get("plugin_version"))
     if version is None:
-        return SaveResult(ERROR, 0, PLACEMENT_UNKNOWN_TEXT)
+        return ERROR, unknown_text
     if not _can_file_into_collections(version):
-        return SaveResult(ERROR, 0, PLACEMENT_OLD_TEXT)
+        return ERROR, old_text
     return None
+
+
+def _placement_problem(fetch: Transport, token: str) -> SaveResult | None:
+    """None when the bridge can file an item into a collection. Reads only: no grant is asked for and no item is written."""
+    refusal = _version_refusal(fetch, token, PLACEMENT_OLD_TEXT, PLACEMENT_UNKNOWN_TEXT)
+    if refusal is None:
+        return None
+    return SaveResult(refusal[0], 0, refusal[1])
 
 
 def _create_item(
@@ -920,6 +960,71 @@ def save_items(
         return _unexpected_stop(items, landed, phase)
 
 
+def _collection_name_problem(name: str) -> str | None:
+    """The first problem with a new collection's name, or None. Makes no request."""
+    stripped = (name or "").strip()
+    if not stripped:
+        return COLLECTION_NAME_EMPTY_TEXT
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in stripped):
+        return COLLECTION_NAME_CONTROL_TEXT
+    if len(stripped) > COLLECTION_NAME_CHARS:
+        return COLLECTION_NAME_LONG_TEXT
+    return None
+
+
+def create_collection(
+    name: str,
+    parent_key: str | None = None,
+    *,
+    transport: Transport | None = None,
+    token_path: Path | None = None,
+) -> CollectionResult:
+    """Create one collection in My Library, inside ``parent_key`` when given. Always returns a result and never raises.
+
+    The name and the parent key are checked before any request. A bridge older than 0.1.4, or one that reports no version,
+    is refused before the create is sent. Only a 201 with a valid collection key confirms the collection. A 4xx refusal
+    creates nothing. A timeout, a lost reply or any other answer may have created it, so it is reported as unknown and is
+    not retried. No grant is asked for: the bridge checks only the bearer token on a write.
+    """
+    problem = _collection_name_problem(name)
+    if problem is not None:
+        return CollectionResult(ERROR, None, problem)
+    if parent_key is not None and COLLECTION_KEY.fullmatch(parent_key) is None:
+        return CollectionResult(ERROR, None, COLLECTION_PARENT_TEXT)
+    token = read_token(token_path)
+    if token is None:
+        return CollectionResult(BRIDGE_OFF, None, COLLECTION_NO_TOKEN_TEXT)
+    fetch = http_request if transport is None else transport
+    title = name.strip()
+    unknown = CollectionResult(UNKNOWN, None, COLLECTION_UNKNOWN_TEXT.format(title))
+    try:
+        refusal = _version_refusal(fetch, token, COLLECTION_CREATE_OLD_TEXT, COLLECTION_CREATE_UNKNOWN_TEXT)
+        if refusal is not None:
+            return CollectionResult(refusal[0], None, refusal[1])
+        body: dict[str, object] = {"name": title}
+        if parent_key is not None:
+            body["parent_key"] = parent_key
+        try:
+            reply = _send(fetch, "POST", COLLECTIONS_PATH, token, body=body)
+        except ZoteroError as exc:
+            if exc.code == "not_running":
+                return CollectionResult(BRIDGE_OFF, None, COLLECTION_NOTHING_TEXT.format(exc.message))
+            if exc.code == "unauthorized":
+                return CollectionResult(ERROR, None, COLLECTION_NOTHING_TEXT.format(exc.message))
+            return unknown
+        if reply.status == 201:
+            key = _json_object(reply.body).get("key")
+            if isinstance(key, str) and COLLECTION_KEY.fullmatch(key):
+                return CollectionResult(SAVED, key, COLLECTION_CREATED_TEXT.format(title))
+            return unknown
+        if 400 <= reply.status < 500:
+            refused = COLLECTION_REFUSED_TEXT.format(_error_code(reply))
+            return CollectionResult(ERROR, None, COLLECTION_NOTHING_TEXT.format(refused))
+        return unknown
+    except Exception:  # noqa: BLE001 - a create never raises into the panel; an unexpected failure may have created it
+        return unknown
+
+
 __all__ = [
     "ANSWERING",
     "BRIDGE_OFF",
@@ -935,12 +1040,14 @@ __all__ = [
     "UNKNOWN",
     "BridgeInputError",
     "BridgeStatus",
+    "CollectionResult",
     "ReadingItem",
     "SaveProgress",
     "SaveResult",
     "bridge_status",
     "bridge_transport",
     "check_item",
+    "create_collection",
     "http_request",
     "parse_lines",
     "read_token",

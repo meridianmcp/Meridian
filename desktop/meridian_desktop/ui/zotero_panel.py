@@ -120,6 +120,17 @@ SCOPE_CURRENT_UNBOUND = "{} searches your whole library. No collection is set."
 SCOPE_SEARCH_IN = " Searched the collection '{}' in {} for this project."
 SCOPE_SEARCH_WHOLE = " This project has no collection set, so the search covered your whole library."
 SCOPE_SEARCHING_TEXT = "Searching the collection '{}' in {}..."
+NEW_COLLECTION_HEADING = "New collection"
+NEW_COLLECTION_INTRO = (
+    "Make a collection in My Library, or inside one of its collections. It is selected above afterwards, so press "
+    "Use this collection to make it the project's. Zotero creates collections only in My Library."
+)
+NEW_NAME_PLACEHOLDER = "Name for the new collection"
+NEW_INSIDE_LABEL = "Inside"
+NEW_TOP_LEVEL_TEXT = "(top level)"
+NEW_BUTTON_TEXT = "Create collection"
+NEW_NOT_USER_TEXT = "New collections are made only in My Library. Pick My Library first. Nothing was created."
+NEW_CREATING_TEXT = "Creating the collection in Zotero through the Meridian bridge..."
 LIBRARIES_FAILED_TEXT = "The Zotero libraries could not be read. Press Reload libraries to try again."
 COLLECTIONS_FAILED_TEXT = "The collections could not be read."
 NOT_SAVED_TEXT = "Not saved: the scope file could not be written ({})."
@@ -163,6 +174,7 @@ CLEAR = "clear"
 PROJECTS = "projects"
 LIBRARIES = "libraries"
 COLLECTIONS = "collections"
+CREATE = "create_collection"
 
 
 def _label(parent: QWidget, name: str, text: str) -> QLabel:
@@ -484,6 +496,7 @@ class ZoteroPanel(QWidget):
         self._result_items: list[ZoteroItem] = []
         self._pending_collection_key = ""
         self._pending_scope_note = ""
+        self._creating = False
         self._action_text = ""
         self._load_texts: dict[str, str] = {}
         self._scope_loaded_once = False
@@ -657,6 +670,7 @@ class ZoteroPanel(QWidget):
         self._scope_status.setVisible(False)
         for widget in (self._scope_current, self._scope_note, self._scope_status):
             layout.addWidget(widget)
+        self._build_new_collection(layout)
 
         self._scope_project.currentIndexChanged.connect(self._on_scope_project_changed)
         self._scope_library.currentIndexChanged.connect(self._on_scope_library_changed)
@@ -665,6 +679,67 @@ class ZoteroPanel(QWidget):
         self._scope_reload.clicked.connect(self._load_libraries)
         self._scope_library.setEnabled(False)
         self._scope_collection.setEnabled(False)
+
+    def _build_new_collection(self, layout: QVBoxLayout) -> None:
+        """A new collection: a name, the collection it goes inside (or top level), and Create. Only My Library is offered."""
+        layout.addWidget(_label(self, "zotero-new-collection-heading", NEW_COLLECTION_HEADING))
+        layout.addWidget(_label(self, "zotero-new-collection-intro", NEW_COLLECTION_INTRO))
+        row = QHBoxLayout()
+        self._new_name = QLineEdit(self)
+        self._new_name.setObjectName("zotero-new-collection-name")
+        self._new_name.setPlaceholderText(NEW_NAME_PLACEHOLDER)
+        self._new_parent = QComboBox(self)
+        self._new_parent.setObjectName("zotero-new-collection-parent")
+        self._new_parent.addItem(NEW_TOP_LEVEL_TEXT, "")
+        self._new_create = QPushButton(NEW_BUTTON_TEXT, self)
+        self._new_create.setObjectName("zotero-new-collection-create")
+        row.addWidget(self._new_name, 1)
+        row.addWidget(_label(self, "zotero-new-collection-inside-label", NEW_INSIDE_LABEL))
+        row.addWidget(self._new_parent, 1)
+        row.addWidget(self._new_create)
+        layout.addLayout(row)
+        self._new_create.clicked.connect(self._on_create_collection_clicked)
+
+    def _fill_parent_choices(self, rows) -> None:
+        """The 'Inside' list for a new collection: top level first, then each collection in tree order, indented."""
+        self._new_parent.clear()
+        self._new_parent.addItem(NEW_TOP_LEVEL_TEXT, "")
+        for collection, depth in rows:
+            self._new_parent.addItem("    " * depth + collection.name, collection.key)
+
+    @Slot()
+    def _on_create_collection_clicked(self) -> None:
+        if self._creating:
+            return
+        library = self._current_library()
+        if library is None or library.library_type != zotero_client.LIBRARY_USER:
+            self._scope_message(NEW_NOT_USER_TEXT)
+            return
+        name = self._new_name.text().strip()
+        if not name:
+            self._scope_message(zotero_bridge.COLLECTION_NAME_EMPTY_TEXT)
+            return
+        chosen = self._new_parent.currentData()
+        parent_key = chosen if isinstance(chosen, str) and chosen else None
+        self._creating = True
+        self._new_create.setEnabled(False)
+        self._scope_message(NEW_CREATING_TEXT)
+        self._start_read(CREATE, functools.partial(self._bridge.create_collection, name, parent_key))
+
+    def _on_create_ready(self, payload: tuple) -> None:
+        result, failure = payload
+        self._creating = False
+        self._new_create.setEnabled(True)
+        if failure is not None or not isinstance(result, zotero_bridge.CollectionResult):
+            self._scope_message(failure or CHECK_FAILED_TEXT.format("NoResult"))
+            return
+        self._scope_message(result.message)
+        if result.state != zotero_bridge.SAVED or not result.key:
+            return
+        # The new collection is selected once the list is read again, and its name is cleared for the next one.
+        self._new_name.clear()
+        self._pending_collection_key = result.key
+        self._load_collections()
 
     def _scope_message(self, text: str) -> None:
         """An action's message (save, clear, a refused save). It shows above the load messages until the next change."""
@@ -735,6 +810,7 @@ class ZoteroPanel(QWidget):
 
     def _load_collections(self) -> None:
         library = self._current_library()
+        self._fill_parent_choices([])
         self._collections_by_key = {}
         self._scope_collection.setEnabled(False)
         self._scope_collection.blockSignals(True)
@@ -802,8 +878,10 @@ class ZoteroPanel(QWidget):
             self._scope_collection.addItem(COLLECTIONS_FAILED_TEXT)
             self._scope_collection.blockSignals(False)
             self._set_load_text("collections", failure)
+            self._fill_parent_choices([])
             return
         rows = zotero_client.collection_rows(list(result or []))
+        self._fill_parent_choices(rows)
         if not rows:
             self._scope_collection.addItem(SCOPE_NO_COLLECTIONS_TEXT)
             self._scope_collection.blockSignals(False)
@@ -963,6 +1041,8 @@ class ZoteroPanel(QWidget):
             self._on_libraries_ready(done.payload)
         elif done.kind == COLLECTIONS:
             self._on_collections_ready(done.payload)
+        elif done.kind == CREATE:
+            self._on_create_ready(done.payload)
 
     def _on_status_ready(self, payload: tuple) -> None:
         result, failure = payload
