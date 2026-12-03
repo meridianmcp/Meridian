@@ -2,6 +2,7 @@
 // 423f5929 — modules migrated .js → .ts; imports are extensionless so esbuild
 // (resolveExtensions) and tsc (bundler resolution) both resolve the .ts files.
 import "./dashboard-core";
+import { isDashboardLive } from "./dashboard-poll-gate";
 import "./dashboard-utils";
 import "./dashboard-demo";
 import "./dashboard-timeline";
@@ -88,6 +89,36 @@ import {
   splitGoalText,
   type GoalParts,
 } from "./dashboard-goal-conflict";
+// Dashboard polls are database work, and a hosted database sleeps only after 10 quiet
+// minutes. A tab nobody is using therefore makes no poll requests (see isDashboardLive).
+let _lastUserActivityAt = Date.now();
+
+function dashboardIsLive(): boolean {
+  return isDashboardLive(document.visibilityState, _lastUserActivityAt, Date.now());
+}
+
+function _onDashboardResume(): void {
+  // Catch up once, so the view is current the moment someone comes back to it.
+  _refreshOnFocus().catch(() => {});
+  refreshHitl();
+}
+
+function _noteUserActivity(): void {
+  const wasLive = dashboardIsLive();
+  _lastUserActivityAt = Date.now();
+  if (!wasLive) _onDashboardResume();
+}
+
+for (const ev of ["pointerdown", "keydown", "scroll", "touchstart"]) {
+  document.addEventListener(ev, _noteUserActivity, { capture: true, passive: true });
+}
+
+// The visibility handlers further down already refresh when a tab comes back, so this one
+// only records the activity.
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") _lastUserActivityAt = Date.now();
+});
+
 ﻿const TABS_KEY = 'meridian.openTabs';
 
 const ACTIVE_PROJECT_KEY = 'meridian.activeProject';
@@ -1892,10 +1923,10 @@ function _armAccountSwitchWatch(loadedEmail: any) {
   // decision_pinned, sprint_item_added, goal_updated, hitl_filed) now drive live
   // section refreshes, and _refreshOnFocus catches new projects on tab focus.
 
-  // Hidden tabs skip the backstop check (each one is a /me call, two database
+  // Hidden or idle tabs skip the backstop check (each one is a /me call, two database
   // reads). The focus path above still catches a switch when the tab is seen again.
   setInterval(() => {
-    if (document.visibilityState !== 'visible') return;
+    if (!dashboardIsLive()) return;
     _checkAccountSwitch();
   }, 60000);
 
@@ -4759,7 +4790,7 @@ function buildTabBody(project: any) {
 
           p._liveFeedInterval = setInterval(() => {
 
-            if (p.activeVtab === 'queue') updateLiveFeed(project.id);
+            if (p.activeVtab === 'queue' && dashboardIsLive()) updateLiveFeed(project.id);
 
             else clearInterval(p._liveFeedInterval);
 
@@ -5289,7 +5320,7 @@ function scheduleLiveRefresh(projectId: any) {
 
     const panel = state.panels[projectId];
 
-    if (panel && panel.activeVtab === 'live') {
+    if (panel && panel.activeVtab === 'live' && dashboardIsLive()) {
 
       await refreshLiveTab(projectId);
 
@@ -11132,11 +11163,11 @@ function initHitlPanel() {
   // 0b9b12c8 — 10s (was 60s) so a blocking HITL appears promptly even when WS
   // push is missed.
   // Hidden tabs skip the poll: each tick is database work that keeps the hosted
-  // database awake, and nobody is looking at a hidden tab. A tab that becomes
+  // database awake, and nobody is looking at it (hidden, or idle past the window). A tab that becomes
   // visible again refreshes once, so nothing waits for the next tick.
   if (_hitlPollTimer) clearInterval(_hitlPollTimer);
   _hitlPollTimer = setInterval(() => {
-    if (document.visibilityState !== 'visible') return;
+    if (!dashboardIsLive()) return;
     refreshHitl();
   }, 10000);
   if (!_hitlVisibilityArmed) {
