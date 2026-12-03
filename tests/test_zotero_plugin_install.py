@@ -284,23 +284,11 @@ def _run_tray_spec_analysis(monkeypatch):
     return namespace["a"]
 
 
-def test_tray_spec_bundles_the_bridge_source_without_test_or_node_modules(monkeypatch):
+def test_tray_spec_does_not_bundle_the_bridge_source(monkeypatch):
+    # The tray installs the pinned signed public bridge instead (test_zotero_public_bridge.py).
     analysis = _run_tray_spec_analysis(monkeypatch)
-    bundled = {}
-    for src, folder in analysis.datas:
-        archive = f"{folder.replace(os.sep, '/')}/{Path(src).name}"
-        if archive.startswith("extensions/zotero-bridge/"):
-            bundled[archive] = Path(src)
-    for required in (
-        "extensions/zotero-bridge/manifest.json",
-        "extensions/zotero-bridge/bootstrap.js",
-        "extensions/zotero-bridge/prefs.js",
-        "extensions/zotero-bridge/lib/bibkey.js",
-        "extensions/zotero-bridge/content/preferences.xhtml",
-    ):
-        assert required in bundled, required
-        assert bundled[required].is_file()
-    assert not any("/test/" in name or "/node_modules/" in name for name in bundled)
+    bundled = [src for src, folder in analysis.datas if folder.replace(os.sep, "/").startswith("extensions/zotero-bridge")]
+    assert bundled == []
 
 
 # ---------------------------------------------------------------------------
