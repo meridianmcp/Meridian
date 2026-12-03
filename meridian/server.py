@@ -293,6 +293,30 @@ TUNNEL_KEEPALIVE_ENABLED = os.environ.get("MERIDIAN_TUNNEL_KEEPALIVE", "").strip
 )
 
 
+# Hosted billing and dunning checks wake the hosted database, so they run at most every
+# HOSTED_CHECK_INTERVAL_S and only when the app has been used since the last run. Idle, they
+# still run once a day, so billing and dunning cannot fall more than a day behind.
+HOSTED_CHECK_INTERVAL_S = 6 * 3600
+HOSTED_CHECK_IDLE_CATCHUP_S = 24 * 3600
+
+
+def hosted_checks_due(
+    now,
+    last_run,
+    activity_seq,
+    last_run_activity_seq,
+    interval_s=HOSTED_CHECK_INTERVAL_S,
+    idle_catchup_s=HOSTED_CHECK_IDLE_CATCHUP_S,
+) -> bool:
+    """True when the hosted checks should run now (see the comment above)."""
+    elapsed = now - last_run
+    if elapsed < interval_s:
+        return False
+    if activity_seq != last_run_activity_seq:
+        return True
+    return elapsed >= idle_catchup_s
+
+
 def _mark_session_connected(session_id, now=None) -> None:
     """Record that *session_id* just proved it's alive (any tool call) so the
     keepalive loop holds its ``last_seen`` fresh through quiet, non-MCP work."""
@@ -691,6 +715,8 @@ async def lifespan(app: FastAPI):
     # can sleep between passes. Override with MERIDIAN_AUTO_SUMMARY_INTERVAL.
     interval_s = float(os.environ.get("MERIDIAN_AUTO_SUMMARY_INTERVAL", 3600))
     app.state.last_storage_check_ts = 0.0  # epoch seconds
+    app.state.last_hosted_activity_seq = _ACTIVITY_SEQ  # activity seen at the last hosted run
+    app.state.last_daily_hosted_day = None  # local date of the last daily overage pass
 
     async def _auto_summary_loop() -> None:
         import time as _time
@@ -748,11 +774,18 @@ async def lifespan(app: FastAPI):
                                     pass
                     except Exception:  # noqa: BLE001
                         pass
-                # v1.0 — hourly storage overage check (hosted only)
+                # v1.0 — storage overage, dunning and Redis budget checks (hosted only). Every 6 h, and
+                # only if the app was used since the last run (see hosted_checks_due).
                 if os.environ.get("MERIDIAN_HOSTED", "").lower() in ("1", "true", "yes"):
                     now_ts = _time.monotonic()
-                    if now_ts - app.state.last_storage_check_ts >= 3600:
+                    if hosted_checks_due(
+                        now_ts,
+                        app.state.last_storage_check_ts,
+                        _ACTIVITY_SEQ,
+                        app.state.last_hosted_activity_seq,
+                    ):
                         app.state.last_storage_check_ts = now_ts
+                        app.state.last_hosted_activity_seq = _ACTIVITY_SEQ
                         try:
                             from .hosted import run_storage_overage_check
                             await run_storage_overage_check(db)
@@ -770,10 +803,13 @@ async def lifespan(app: FastAPI):
                             await run_redis_overage_check(db)
                         except Exception:  # noqa: BLE001
                             pass
-                        # Daily at 3am: compute + storage overage check
+                        # Once a day, on the first hosted run after 3am local: compute + storage
+                        # overage check. The 6-hour cadence need not land on 3am itself.
                         import time as _time2
-                        _local_hour = _time2.localtime().tm_hour
-                        if _local_hour == 3:
+                        _local = _time2.localtime()
+                        _today = _time2.strftime("%Y-%m-%d", _local)
+                        if _local.tm_hour >= 3 and app.state.last_daily_hosted_day != _today:
+                            app.state.last_daily_hosted_day = _today
                             try:
                                 from .hosted import run_overage_check
                                 await run_overage_check(db)
