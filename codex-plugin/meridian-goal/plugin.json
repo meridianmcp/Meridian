@@ -1,0 +1,6 @@
+{
+  "name": "meridian-goal",
+  "version": "0.1.0",
+  "description": "Meridian executor /goal skill: claim and finish pending sprint items, with the step-0 check on pasted handoffs.",
+  "keywords": ["meridian", "goal", "sprint"]
+}

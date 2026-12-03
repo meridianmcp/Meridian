@@ -549,7 +549,22 @@ async def handle_start_session(
                 _cmd_file = _rp + "/.claude/commands/goal.md"
                 _has_skill = _os.path.isdir(_skill_dir)
                 _has_cmd = _os.path.isfile(_cmd_file)
-                if not _has_skill and not _has_cmd:
+                # Codex route: the repo's .agents/plugins/marketplace.json lists the
+                # meridian-goal plugin. That shows the plugin is offered in this repo;
+                # it cannot see whether the plugin is installed on this machine.
+                _has_codex_plugin = False
+                try:
+                    import json as _json  # noqa: PLC0415
+
+                    with open(_rp + "/.agents/plugins/marketplace.json", encoding="utf-8") as _fh:
+                        _market = _json.load(_fh)
+                    _has_codex_plugin = any(
+                        isinstance(_p, dict) and _p.get("name") == "meridian-goal"
+                        for _p in (_market.get("plugins") or [])
+                    )
+                except (OSError, ValueError, AttributeError):
+                    _has_codex_plugin = False
+                if not _has_skill and not _has_cmd and not _has_codex_plugin:
                     result["setup_warning"] = (
                         "The /goal slash command is not registered in this "
                         f"repo ({_repo_path_check}). "
@@ -560,6 +575,8 @@ async def handle_start_session(
                         "-o .claude/skills/goal/SKILL.md "
                         "(or copy the template from the AGENTS.md 'First-time "
                         "executor install' section). "
+                        "For Codex, list the meridian-goal plugin in "
+                        ".agents/plugins/marketplace.json. "
                         "Commit the file so all future sessions in this repo "
                         "recognise /goal automatically."
                     )

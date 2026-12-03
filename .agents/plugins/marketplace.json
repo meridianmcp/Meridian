@@ -1,0 +1,20 @@
+{
+  "name": "meridian",
+  "interface": {
+    "displayName": "Meridian"
+  },
+  "plugins": [
+    {
+      "name": "meridian-goal",
+      "source": {
+        "source": "local",
+        "path": "./codex-plugin/meridian-goal"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}
