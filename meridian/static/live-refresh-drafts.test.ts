@@ -446,6 +446,9 @@ describe("the throttled Live refresh after a sprint_item_added / sprint_item_upd
     (window as any).addSprintItemFromInput = addItem;
     fns = load(["handleWsEvent", "scheduleLiveRefresh", "refreshLiveTab", "sprintItemEdit"], {
       state,
+      // The idle poll gate has its own tests (dashboard-poll-gate.test.ts). This file tests the
+      // repaint path, so the tab is treated as live here.
+      dashboardIsLive: () => true,
       api: vi.fn(async () => ({})),
       toast: vi.fn(),
       refreshSprintSurfaces: vi.fn(async () => {}),

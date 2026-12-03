@@ -280,10 +280,24 @@ SESSION_KEEPALIVE_TTL_S = int(os.environ.get("MERIDIAN_KEEPALIVE_TTL_S", "300"))
 # session_id -> monotonic timestamp of the last activity that proved liveness.
 _CONNECTED_SESSIONS: dict[str, float] = {}
 
+# Counts every MCP call this process has served. The auto-summary sweep remembers the
+# value it saw at its last pass and skips the next pass when nothing has changed, so an
+# idle hosted database gets no sweep writes at all.
+_ACTIVITY_SEQ = 0
+
+# Off by default. The tunnel pass runs a database write every minute for as long as a
+# tunnel socket is open, which keeps a hosted database awake around the clock. Set
+# MERIDIAN_TUNNEL_KEEPALIVE=1 to turn it back on.
+TUNNEL_KEEPALIVE_ENABLED = os.environ.get("MERIDIAN_TUNNEL_KEEPALIVE", "").strip().lower() in (
+    "1", "true", "yes", "on",
+)
+
 
 def _mark_session_connected(session_id, now=None) -> None:
     """Record that *session_id* just proved it's alive (any tool call) so the
     keepalive loop holds its ``last_seen`` fresh through quiet, non-MCP work."""
+    global _ACTIVITY_SEQ
+    _ACTIVITY_SEQ += 1
     if not session_id:
         return
     _CONNECTED_SESSIONS[session_id] = time.monotonic() if now is None else now
@@ -444,7 +458,8 @@ async def _run_session_keepalive_loop(db, app=None) -> None:
         try:
             await asyncio.sleep(SESSION_KEEPALIVE_INTERVAL_S)
             await _keepalive_connected_sessions(db)
-            await _keepalive_tunnel_sessions(app)
+            if TUNNEL_KEEPALIVE_ENABLED:
+                await _keepalive_tunnel_sessions(app)
             # Batched Redis command counter: flush on the batch window or a
             # buffered-count threshold, never on every tick. No DB work otherwise.
             try:
@@ -679,55 +694,60 @@ async def lifespan(app: FastAPI):
 
     async def _auto_summary_loop() -> None:
         import time as _time
+        last_sweep_seq = _ACTIVITY_SEQ  # sweep only after an MCP call newer than this
         while True:
             try:
                 await asyncio.sleep(interval_s)
-                await db_module.run_auto_summary_cycle(db)
-                # Archive sessions silent for 24h+ so dead runs drop out of the
-                # active list and release any in_progress tasks they were holding.
-                try:
-                    await db_module.expire_inactive_sessions(db)
-                except Exception:  # noqa: BLE001
-                    pass
-                # v1.0.1 — PID watchdog: mark orphaned in_progress tasks as failed
-                try:
-                    stale = await db_module.get_in_progress_tasks_with_pid(db)
-                    for t in stale:
-                        pid = t.get("worker_pid")
-                        if pid is None:
-                            continue
-                        if not pid_is_alive(int(pid)):
-                            # PID is dead — mark the task failed. Use the
-                            # shared cross-platform probe: os.kill(pid, 0) on
-                            # Windows can emit a console CTRL+C event.
-                            await db_module.update_task(
-                                db, t["id"],
-                                status="failed",
-                                description=(
-                                    f"[claude-error] worker process died "
-                                    f"unexpectedly (PID {pid})"
-                                ),
-                            )
-                            # 769e24a7 — process death is one of the
-                            # terminal signals Dispatcher.
-                            # reconcile_active_leases watches for via
-                            # task_log status (this update_task call is
-                            # exactly what makes it observable). Wake the
-                            # dispatcher immediately, best-effort, instead
-                            # of leaving the freed capacity undiscovered
-                            # until its own next scheduled pass (up to
-                            # `interval` seconds later). No-op when the
-                            # dispatcher feature is disabled (the default)
-                            # or hasn't started yet — app.state.dispatcher
-                            # is only ever set by start_dispatcher_if_enabled.
-                            try:
-                                _dispatcher = getattr(app.state, "dispatcher", None)
-                                if _dispatcher is not None:
-                                    _dispatcher.trigger()
-                            except Exception:  # noqa: BLE001
-                                pass
-                except Exception:  # noqa: BLE001
-                    pass
+                # Sweep only if an MCP call has happened since the last sweep (see _ACTIVITY_SEQ).
+                sweep_due = _ACTIVITY_SEQ != last_sweep_seq
+                last_sweep_seq = _ACTIVITY_SEQ
+                if sweep_due:
+                    await db_module.run_auto_summary_cycle(db)
+                    # Archive sessions silent for 24h+ so dead runs drop out of the
+                    # active list and release any in_progress tasks they were holding.
+                    try:
+                        await db_module.expire_inactive_sessions(db)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    # v1.0.1 — PID watchdog: mark orphaned in_progress tasks as failed
+                    try:
+                        stale = await db_module.get_in_progress_tasks_with_pid(db)
+                        for t in stale:
+                            pid = t.get("worker_pid")
+                            if pid is None:
+                                continue
+                            if not pid_is_alive(int(pid)):
+                                # PID is dead — mark the task failed. Use the
+                                # shared cross-platform probe: os.kill(pid, 0) on
+                                # Windows can emit a console CTRL+C event.
+                                await db_module.update_task(
+                                    db, t["id"],
+                                    status="failed",
+                                    description=(
+                                        f"[claude-error] worker process died "
+                                        f"unexpectedly (PID {pid})"
+                                    ),
+                                )
+                                # 769e24a7 — process death is one of the
+                                # terminal signals Dispatcher.
+                                # reconcile_active_leases watches for via
+                                # task_log status (this update_task call is
+                                # exactly what makes it observable). Wake the
+                                # dispatcher immediately, best-effort, instead
+                                # of leaving the freed capacity undiscovered
+                                # until its own next scheduled pass (up to
+                                # `interval` seconds later). No-op when the
+                                # dispatcher feature is disabled (the default)
+                                # or hasn't started yet — app.state.dispatcher
+                                # is only ever set by start_dispatcher_if_enabled.
+                                try:
+                                    _dispatcher = getattr(app.state, "dispatcher", None)
+                                    if _dispatcher is not None:
+                                        _dispatcher.trigger()
+                                except Exception:  # noqa: BLE001
+                                    pass
+                    except Exception:  # noqa: BLE001
+                        pass
                 # v1.0 — hourly storage overage check (hosted only)
                 if os.environ.get("MERIDIAN_HOSTED", "").lower() in ("1", "true", "yes"):
                     now_ts = _time.monotonic()

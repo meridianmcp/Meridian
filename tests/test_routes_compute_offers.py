@@ -24,6 +24,10 @@ SENTINEL = "SENTINEL-ROUTE-KEY-DO-NOT-LEAK-b13e"
 FIXTURES = Path(__file__).parent / "fixtures" / "runpod_catalog"
 T0 = datetime(2026, 11, 9, 14, 0, tzinfo=timezone.utc)
 FORWARDING_HEADERS = ("x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "forwarded", "x-real-ip")
+# Captured before the autouse guard below replaces socket.getaddrinfo, so a test can still use the real one
+# for loopback only (see local_db_only).
+_REAL_GETADDRINFO = socket.getaddrinfo
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 @pytest.fixture(autouse=True)
@@ -33,6 +37,23 @@ def _no_network(monkeypatch):
 
     monkeypatch.setattr(socket, "getaddrinfo", _refuse)
     monkeypatch.setattr(socket, "create_connection", _refuse)
+
+
+@pytest.fixture
+def local_db_only(monkeypatch):
+    """Resolve loopback names only, for the CI Postgres service.
+
+    The conftest ``client`` fixture boots the full app against the Postgres service that CI runs on
+    localhost. The autouse guard above refuses every name lookup, so that connection failed before the test
+    body ran. This fixture lets loopback names through and still refuses every external name.
+    """
+
+    def _loopback_or_refuse(host, *args, **kwargs):
+        if host in _LOOPBACK_HOSTS:
+            return _REAL_GETADDRINFO(host, *args, **kwargs)
+        raise RuntimeError("network access is disabled in this test")
+
+    monkeypatch.setattr(socket, "getaddrinfo", _loopback_or_refuse)
 
 
 @pytest.fixture(autouse=True)
@@ -372,7 +393,7 @@ def test_the_full_app_mounts_the_route():
     assert "/compute/offers" in paths
 
 
-def test_the_full_app_hosted_gate_denies_the_offers_route_to_anonymous_callers(client, monkeypatch):
+def test_the_full_app_hosted_gate_denies_the_offers_route_to_anonymous_callers(local_db_only, client, monkeypatch):
     # The conftest client runs the app lifespan, which the hosted gate needs for its state.
     monkeypatch.setenv("MERIDIAN_HOSTED", "1")
     resp = client.get("/compute/offers")
