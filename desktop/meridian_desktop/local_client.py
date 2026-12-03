@@ -159,8 +159,17 @@ def _transport_error(reason: object) -> LocalClientError:
     return LocalClientError("unreachable", UNREACHABLE_MESSAGE)
 
 
-def _get(base_url: str, path: str, timeout: float, transport: Transport | None = None) -> _Reply:
-    """GET one path under base_url. A non-2xx status is returned as a reply, not raised.
+def _send(
+    method: str,
+    base_url: str,
+    path: str,
+    timeout: float,
+    transport: Transport | None = None,
+    body: bytes | None = None,
+) -> _Reply:
+    """Send one request under base_url, with the same loopback, redirect and size rules as GET. ``body``, when given, is sent as JSON.
+
+    A non-2xx status is returned as a reply, not raised.
 
     ``timeout`` is the socket timeout for each blocking read: the connect, each header line and
     each body read. The body deadline is ``timeout`` seconds from the start of this call, and it is
@@ -174,8 +183,9 @@ def _get(base_url: str, path: str, timeout: float, transport: Transport | None =
     deadline = time.monotonic() + timeout
     request = urllib.request.Request(
         base_url.rstrip("/") + path,
-        method="GET",
-        headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+        data=body,
+        method=method,
+        headers=_request_headers(body),
     )
     if transport is not None:
         return transport(request, timeout)
@@ -195,6 +205,18 @@ def _get(base_url: str, path: str, timeout: float, transport: Transport | None =
         raise LocalClientError("unreachable", UNREACHABLE_MESSAGE) from None
     except ValueError:
         raise LocalClientError("bad_url", BAD_URL_MESSAGE) from None
+
+
+def _request_headers(body: bytes | None) -> dict[str, str]:
+    headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    return headers
+
+
+def _get(base_url: str, path: str, timeout: float, transport: Transport | None = None) -> _Reply:
+    """GET one path under base_url. The same rules as _send, with no body."""
+    return _send("GET", base_url, path, timeout, transport)
 
 
 def _json_object(body: bytes) -> dict[str, Any] | None:
@@ -273,6 +295,84 @@ def list_projects(
     return [{key: row.get(key) for key in PROJECT_COLUMNS} for row in rows]
 
 
+# Papers (decision d4aee9d5: one project holds one paper). The server routes are in meridian/routes/notes.py.
+def _paper_path(project_id: str, suffix: str = "") -> str:
+    return "/projects/" + urllib.parse.quote(project_id, safe="") + "/paper-sources" + suffix
+
+
+def _detail_text(body: bytes) -> str | None:
+    """The FastAPI detail message when the server sent one, read from a string or from a dict's message."""
+    payload = _json_object(body)
+    detail = payload.get("detail") if payload is not None else None
+    if isinstance(detail, str) and detail.strip():
+        return detail.strip()
+    if isinstance(detail, dict) and isinstance(detail.get("message"), str) and detail["message"].strip():
+        return detail["message"].strip()
+    return None
+
+
+def _paper_error(reply: _Reply) -> LocalClientError:
+    message = _detail_text(reply.body) or f"The local Meridian server returned HTTP {reply.status}."
+    return LocalClientError(_server_code(reply.status, reply.body), message)
+
+
+def list_paper_sources(
+    base_url: str,
+    project_id: str,
+    timeout: float = DEFAULT_TIMEOUT,
+    *,
+    transport: Transport | None = None,
+) -> list[dict[str, Any]]:
+    """GET the sources recorded for one project, from {"sources": [...]}. A rejected request raises LocalClientError."""
+    reply = _send("GET", base_url, _paper_path(project_id), timeout, transport)
+    if reply.status != 200:
+        raise _paper_error(reply)
+    payload = _json_object(reply.body)
+    sources = payload.get("sources") if payload is not None else None
+    if not isinstance(sources, list) or not all(isinstance(item, dict) for item in sources):
+        raise LocalClientError("bad_json", BAD_JSON_MESSAGE)
+    return sources
+
+
+def add_paper_source(
+    base_url: str,
+    project_id: str,
+    *,
+    paper_key: str,
+    kind: str,
+    locator: str,
+    label: str | None = None,
+    timeout: float = DEFAULT_TIMEOUT,
+    transport: Transport | None = None,
+) -> dict[str, Any]:
+    """POST one source for a project. A 409 (a second paper, or a duplicate) raises LocalClientError with the server's words."""
+    body = json.dumps(
+        {"paper_key": paper_key, "kind": kind, "locator": locator, "label": label or None}
+    ).encode("utf-8")
+    reply = _send("POST", base_url, _paper_path(project_id), timeout, transport, body)
+    if reply.status not in (200, 201):
+        raise _paper_error(reply)
+    source = _json_object(reply.body)
+    if source is None:
+        raise LocalClientError("bad_json", BAD_JSON_MESSAGE)
+    return source
+
+
+def remove_paper_source(
+    base_url: str,
+    project_id: str,
+    source_id: str,
+    timeout: float = DEFAULT_TIMEOUT,
+    *,
+    transport: Transport | None = None,
+) -> None:
+    """DELETE one source. A 404 (not this project's) raises LocalClientError."""
+    path = _paper_path(project_id, "/" + urllib.parse.quote(source_id, safe=""))
+    reply = _send("DELETE", base_url, path, timeout, transport)
+    if reply.status not in (200, 204):
+        raise _paper_error(reply)
+
+
 def _runpod_json(path: str, base_url: str, timeout: float) -> dict[str, Any]:
     reply = _get(base_url, path, timeout)
     if 300 <= reply.status < 400:
@@ -338,6 +438,9 @@ __all__ = [
     "Transport",
     "assert_loopback",
     "list_projects",
+    "list_paper_sources",
+    "add_paper_source",
+    "remove_paper_source",
     "offers_path",
     "probe_health",
     "runpod_check",

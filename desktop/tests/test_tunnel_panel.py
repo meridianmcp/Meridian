@@ -417,9 +417,9 @@ def test_the_tunnel_tab_page_is_a_scroll_area_like_the_zotero_and_latex_tabs(qtb
     assert isinstance(tunnel_page, QScrollArea)
     assert tunnel_page.widgetResizable() is True
     assert isinstance(tunnel_page.widget(), TunnelPanel)
-    # The Zotero and LaTeX tabs are scroll areas too, so the lower part of the panel is reachable by scrolling.
+    # The Zotero and Papers tabs are scroll areas too, so the lower part of the panel is reachable by scrolling.
     assert isinstance(tabs["Zotero"], QScrollArea)
-    assert isinstance(tabs["LaTeX"], QScrollArea)
+    assert isinstance(tabs["Papers"], QScrollArea)
 
 
 # ------------------------------------------------------------------ the slot table and the recent log (no Qt)
