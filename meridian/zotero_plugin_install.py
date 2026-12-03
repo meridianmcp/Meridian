@@ -73,6 +73,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 import zipfile
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -89,6 +90,8 @@ _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 
 _SOURCE_DIR = Path(__file__).resolve().parent.parent / "extensions" / "zotero-bridge"
 _RUNTIME_FILES = ("manifest.json", "bootstrap.js", "prefs.js")
+# Packed when present. The real checkout always has it, and a test checks the real build includes it (MIT needs the notice in every copy).
+_OPTIONAL_RUNTIME_FILES = ("LICENSE",)
 _RUNTIME_DIRS = ("api", "content", "lib")
 _EXCLUDED_PARTS = frozenset({"test", "node_modules", "__pycache__"})
 _EXCLUDED_NAMES = frozenset({"package.json", "package-lock.json", "README.md"})
@@ -202,6 +205,10 @@ def _runtime_files(source: Path) -> list[tuple[str, Path]]:
         if not path.is_file():
             raise FileNotFoundError(f"zotero bridge source is missing {name}: {path}")
         found[name] = path
+    for name in _OPTIONAL_RUNTIME_FILES:
+        path = source / name
+        if path.is_file():
+            found[name] = path
     for folder in _RUNTIME_DIRS:
         base = source / folder
         if not base.is_dir():
@@ -642,6 +649,60 @@ def _signed_refusal(stored: Any, unsigned: "Path | str") -> "dict[str, Any] | No
     return blocked if blocked is not None else _needs_signature_result(unsigned)
 
 
+# ---------------------------------------------------------------------------
+# The pinned public bridge: what a build with no bridge source installs
+# ---------------------------------------------------------------------------
+#
+# A frozen tray build carries no bridge source, so it cannot build or fingerprint the bridge. It installs the signed
+# release the owner published, pinned here by version and SHA-256 and fetched only from that release's address.
+# A checkout that has the source keeps the build-and-sign path.
+
+PUBLIC_BRIDGE_VERSION = "0.1.4"
+PUBLIC_BRIDGE_PREFIX = "https://github.com/meridianmcp/zotero-bridge-updates/releases/download/"
+PUBLIC_BRIDGE_URL = PUBLIC_BRIDGE_PREFIX + "v0.1.4/meridian-zotero%40usemeridian.us-0.1.4.xpi"
+PUBLIC_BRIDGE_SHA256 = "cf9e85d2374faf764b359b5af77371062c356060a144439e30c56ef3358802d7"
+PUBLIC_BRIDGE_MAX_BYTES = 1_000_000
+PUBLIC_XPI_FILENAME = f"meridian-zotero-public-{PUBLIC_BRIDGE_VERSION}.xpi"
+
+
+class PublicBridgeError(Exception):
+    """A message safe to show in the tray. The install stops, and nothing is written to Zotero."""
+
+
+def _download_public_bridge(url: str) -> bytes:
+    """The pinned release file over HTTPS. Only the release address is allowed. Raises PublicBridgeError only."""
+    if not url.startswith(PUBLIC_BRIDGE_PREFIX):
+        raise PublicBridgeError("The Zotero bridge download address is not the pinned release address. Nothing was installed.")
+    try:
+        request = urllib.request.Request(url, headers={"User-Agent": "meridian-tray"})
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return response.read(PUBLIC_BRIDGE_MAX_BYTES + 1)
+    except OSError:
+        raise PublicBridgeError("The Zotero bridge could not be downloaded. Check the connection and try again.") from None
+
+
+def ensure_public_bridge(state_dir: "Path | str", *, download: "Callable[[str], bytes] | None" = None) -> Path:
+    """The pinned signed bridge in ``state_dir``. Downloaded only when it is missing or its bytes do not match.
+
+    Raises PublicBridgeError when the download fails or its SHA-256 is not the pinned one. Nothing is stored then.
+    """
+    target = Path(state_dir) / PUBLIC_XPI_FILENAME
+    if target.is_file() and _sha256(target.read_bytes()) == PUBLIC_BRIDGE_SHA256:
+        return target
+    fetch = download if download is not None else _download_public_bridge
+    data = fetch(PUBLIC_BRIDGE_URL)
+    if len(data) > PUBLIC_BRIDGE_MAX_BYTES or _sha256(data) != PUBLIC_BRIDGE_SHA256:
+        raise PublicBridgeError("The downloaded Zotero bridge does not match its pinned hash. Nothing was installed.")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_bytes(target, data)
+    return target
+
+
+def _bundled_source_present() -> bool:
+    """True when this build carries the bridge source. A frozen tray build does not."""
+    return (_bundled_source_dir() / "manifest.json").is_file()
+
+
 def _prepare_default_install() -> "tuple[Path, Path, str] | dict[str, Any]":
     """The default profile, the verified signed file and its hash, resolved before anything is closed. Never raises.
 
@@ -659,6 +720,10 @@ def _prepare_default_install() -> "tuple[Path, Path, str] | dict[str, Any]":
             return _result("no_profile", None)
         if not is_zotero_profile(profile):
             return _result("refused_not_profile", None, error=_NOT_PROFILE_MESSAGE.format(profile=profile))
+        if not _bundled_source_present():
+            # No source to build or fingerprint: install the pinned signed release, checked by its hash.
+            public = ensure_public_bridge(signing_state_dir())
+            return profile, public, PUBLIC_BRIDGE_SHA256
         unsigned = build_xpi(default_xpi_path())
         stored = _stored_with_fetch()
         refusal = _signed_refusal(stored, unsigned)
