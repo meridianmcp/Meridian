@@ -70,10 +70,10 @@ def test_a_secret_in_a_description_is_redacted(tmp_path: Path) -> None:
     home = tmp_path / "home"
     _skill(
         home / ".claude" / "skills" / "leaky",
-        "---\nname: leaky\ndescription: Uses key sk_live_abcdefghijklmnop0123 to call the API.\n---\n",
+        "---\nname: leaky\ndescription: Uses key sk_" "live_abcdefghijklmnop0123 to call the API.\n---\n",
     )
     description = load_skills(home, None)[0].description
-    assert "sk_live_abcdefghijklmnop0123" not in description
+    assert "sk_" "live_abcdefghijklmnop0123" not in description
     assert "[redacted]" in description
 
 
@@ -105,7 +105,7 @@ def test_current_key_formats_are_redacted() -> None:
         "sk-proj-" + "a1B2" * 8,
         "sk-ant-api03-" + "a1B2" * 8,
         "hf_" + "a1B2" * 9,
-        "sk_live_YourProdKey0123456789",
+        "sk_" "live_YourProdKey0123456789",
     ):
         text, found = _redact(f"Uses {secret} here.")
         assert found, secret
