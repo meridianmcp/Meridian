@@ -101,6 +101,12 @@
   } catch (e3) {
   }
 
+  // meridian/static/dashboard-poll-gate.ts
+  var DASHBOARD_IDLE_MS = 5 * 60 * 1e3;
+  function isDashboardLive(visibility, lastActivityAt, now, idleMs = DASHBOARD_IDLE_MS) {
+    return visibility === "visible" && now - lastActivityAt < idleMs;
+  }
+
   // meridian/static/dashboard-utils.ts
   var _PLAN_LABELS2 = {
     solo: "Standard",
@@ -12296,6 +12302,26 @@ ${n2.tags || ""}`.toLowerCase();
   }
 
   // meridian/static/dashboard.ts
+  var _lastUserActivityAt = Date.now();
+  function dashboardIsLive() {
+    return isDashboardLive(document.visibilityState, _lastUserActivityAt, Date.now());
+  }
+  function _onDashboardResume() {
+    _refreshOnFocus().catch(() => {
+    });
+    refreshHitl();
+  }
+  function _noteUserActivity() {
+    const wasLive = dashboardIsLive();
+    _lastUserActivityAt = Date.now();
+    if (!wasLive) _onDashboardResume();
+  }
+  for (const ev of ["pointerdown", "keydown", "scroll", "touchstart"]) {
+    document.addEventListener(ev, _noteUserActivity, { capture: true, passive: true });
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") _lastUserActivityAt = Date.now();
+  });
   var TABS_KEY = "meridian.openTabs";
   var ACTIVE_PROJECT_KEY = "meridian.activeProject";
   var _initialDashboardState = {
@@ -13217,7 +13243,7 @@ ${n2.tags || ""}`.toLowerCase();
       }
     });
     setInterval(() => {
-      if (document.visibilityState !== "visible") return;
+      if (!dashboardIsLive()) return;
       _checkAccountSwitch2();
     }, 6e4);
   }
@@ -15239,7 +15265,7 @@ Current: ${current2 || "(none)"}`,
             loadRecentRuns(project.id);
             clearInterval(p3._liveFeedInterval);
             p3._liveFeedInterval = setInterval(() => {
-              if (p3.activeVtab === "queue") updateLiveFeed(project.id);
+              if (p3.activeVtab === "queue" && dashboardIsLive()) updateLiveFeed(project.id);
               else clearInterval(p3._liveFeedInterval);
             }, 5e3);
           } else {
@@ -15577,7 +15603,7 @@ Current: ${current2 || "(none)"}`,
     s3.timer = setTimeout(async () => {
       s3.lastRefresh = Date.now();
       const panel = state.panels[projectId];
-      if (panel && panel.activeVtab === "live") {
+      if (panel && panel.activeVtab === "live" && dashboardIsLive()) {
         await refreshLiveTab(projectId);
       }
       scheduleLiveRefresh(projectId);
@@ -19218,7 +19244,7 @@ get_context_block(project_id="${PROJECT_QUOTE}", mode="full")`;
     refreshHitl();
     if (_hitlPollTimer) clearInterval(_hitlPollTimer);
     _hitlPollTimer = setInterval(() => {
-      if (document.visibilityState !== "visible") return;
+      if (!dashboardIsLive()) return;
       refreshHitl();
     }, 1e4);
     if (!_hitlVisibilityArmed) {
