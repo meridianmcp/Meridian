@@ -4914,6 +4914,29 @@ async def _migrate_pg_board_snapshot_revisions(conn: PostgresConnection) -> None
     )
 
 
+async def _migrate_pg_paper_sources(conn: PostgresConnection) -> None:
+    """Decision 4efcb687 — paper_sources (mirrors SQLite): where each paper lives.
+
+    One row per (project, paper, kind, locator). Deleting a project removes its rows
+    through the foreign key. Idempotent. Mirrors migrations._migrate_paper_sources.
+    """
+    await conn.executescript(
+        "CREATE TABLE IF NOT EXISTS paper_sources ("
+        "    id TEXT PRIMARY KEY,"
+        "    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,"
+        "    paper_key TEXT NOT NULL,"
+        "    kind TEXT NOT NULL CHECK (kind IN ('overleaf','local','onedrive','docx')),"
+        "    locator TEXT NOT NULL,"
+        "    label TEXT,"
+        "    created_at TEXT NOT NULL,"
+        "    updated_at TEXT NOT NULL,"
+        "    UNIQUE (project_id, paper_key, kind, locator)"
+        ");"
+        "CREATE INDEX IF NOT EXISTS idx_paper_sources_project_key "
+        "ON paper_sources(project_id, paper_key);"
+    )
+
+
 async def _migrate_pg_wave_runs(conn: PostgresConnection) -> None:
     """2a654cb0 — wave_runs / wave_run_events / wave_run_children (mirrors SQLite).
 
@@ -6096,6 +6119,7 @@ _PG_MIGRATIONS_LATE = (
     _migrate_pg_claim_verification_mode,
     _migrate_pg_handoff_tokens_consumed_at,
     _migrate_pg_board_snapshot_revisions,
+    _migrate_pg_paper_sources,
     _migrate_pg_wave_runs,
     _migrate_pg_handoff_tokens_body_hash,
     _migrate_pg_project_capabilities,
