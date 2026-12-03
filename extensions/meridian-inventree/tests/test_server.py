@@ -395,9 +395,23 @@ def test_get_part_rejects_a_path_like_id_without_a_request(tmp_path: Path) -> No
     assert transport.calls == []
 
 
-def test_roles_returns_the_list_under_roles(tmp_path: Path) -> None:
-    app, _ = _app(tmp_path, {("GET", "/api/user/roles/"): (200, [{"name": "part", "view": True}])})
-    assert app.tools["inventree_roles"]() == {"roles": [{"name": "part", "view": True}]}
+def test_roles_returns_the_role_object_from_the_live_shape(tmp_path: Path) -> None:
+    # The body shape InvenTree 1.7.2 returns (users/serializers.py RoleSerializer), checked live.
+    live = {
+        "user": 2,
+        "username": "meridian-reader",
+        "roles": {"admin": None, "part": ["view"], "stock": ["view"]},
+        "permissions": {},
+        "is_staff": False,
+        "is_superuser": False,
+    }
+    app, _ = _app(tmp_path, {("GET", "/api/user/roles/"): (200, live)})
+    assert app.tools["inventree_roles"]() == {
+        "username": "meridian-reader",
+        "is_staff": False,
+        "is_superuser": False,
+        "roles": {"admin": None, "part": ["view"], "stock": ["view"]},
+    }
 
 
 def test_check_version_reports_writes_refused_by_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

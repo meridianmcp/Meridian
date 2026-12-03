@@ -90,7 +90,7 @@ def _answer_by_path(call: Call) -> tuple[int, bytes]:
     """Answer every read tool with a shape it accepts, based on the path alone."""
     path = urllib.parse.urlsplit(call.url).path
     if path.endswith("/user/roles/"):
-        return reply(200, [{"name": "viewer"}])
+        return reply(200, {"user": 2, "username": "viewer", "roles": {"part": ["view"]}, "permissions": {}, "is_staff": False, "is_superuser": False})
     if path.rstrip("/").rsplit("/", 1)[-1].isdigit():
         return reply(200, {"pk": 42})
     return reply(200, {"count": 0, "next": None, "results": []})
@@ -364,14 +364,40 @@ def test_query_must_be_a_string() -> None:
 # ---------------------------------------------------------------- roles
 
 
-def test_roles_returns_the_role_list() -> None:
-    transport = fixed([{"name": "part_manager"}])
+LIVE_ROLE_OBJECT = {
+    "user": 2,
+    "username": "meridian-reader",
+    "roles": {"admin": None, "part": ["view"], "stock": ["view"], "bom": None},
+    "permissions": {},
+    "is_staff": False,
+    "is_superuser": False,
+}
+
+
+def test_roles_returns_the_role_object_from_the_live_shape() -> None:
+    transport = fixed(LIVE_ROLE_OBJECT)
 
     result = read_tools.roles(_client(transport))
 
-    assert result == {"roles": [{"name": "part_manager"}]}
+    assert result == {
+        "username": "meridian-reader",
+        "is_staff": False,
+        "is_superuser": False,
+        "roles": {"admin": None, "part": ["view"], "stock": ["view"], "bom": None},
+    }
     assert transport.calls[0].method == "GET"
     assert transport.calls[0].url == f"{BASE}/api/user/roles/"
+
+
+def test_roles_reports_a_superuser_token() -> None:
+    result = read_tools.roles(_client(fixed({**LIVE_ROLE_OBJECT, "is_superuser": True})))
+    assert result["is_superuser"] is True
+
+
+def test_roles_bare_list_is_bad_response() -> None:
+    with pytest.raises(InvenTreeError) as info:
+        read_tools.roles(_client(fixed([{"name": "part"}])))
+    assert info.value.code == "bad_response"
 
 
 def test_roles_non_list_response_is_bad_response() -> None:

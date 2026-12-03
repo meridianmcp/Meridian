@@ -29,6 +29,7 @@ import aiosqlite
 
 from meridian import capability_manifest as _capability_manifest
 from meridian import capability_profile as _capability_profile
+from meridian import event_bus as _event_bus
 from meridian.finding_identity import finding_identity as _finding_identity
 from meridian.rights_policy import COMMERCIALIZED, STANDARD_PUBLICATION, RightsPolicyError
 
@@ -270,15 +271,23 @@ def _publish_task(event_type: str, task: dict[str, Any]) -> None:
     project_id = task.get("project_id")
     if not project_id:
         return
+    event = {"type": event_type, "task": task}
+    _deliver_event_local(project_id, event)
+    # Other machines may hold listeners for this project even when this one does not.
+    _event_bus.publish_remote(project_id, event)
+
+
+def _deliver_event_local(project_id: str, event: dict[str, Any]) -> None:
+    """Put one event into every open WebSocket queue for the project in this process.
+    Does not publish to the bus. Remote events arrive here from the subscriber."""
     listeners = _TASK_LISTENERS.get(project_id)
     if not listeners:
         return
-    event = {"type": event_type, "task": task}
     for q in list(listeners):
         try:
             q.put_nowait(event)
         except asyncio.QueueFull:
-            pass
+            _log.warning("WS broadcast queue full for project %s — event dropped", project_id[:8])
 
 
 def _publish_project_event(project_id: str, event_type: str, payload: dict[str, Any]) -> None:
@@ -293,14 +302,10 @@ def _publish_project_event(project_id: str, event_type: str, payload: dict[str, 
         "WS broadcast: type=%s project=%s listeners=%d",
         event_type, project_id[:8], n_listeners,
     )
-    if not listeners:
-        return
     event = {"type": event_type, "project_id": project_id, **payload}
-    for q in list(listeners):
-        try:
-            q.put_nowait(event)
-        except asyncio.QueueFull:
-            _log.warning("WS broadcast queue full for project %s — event dropped", project_id[:8])
+    _deliver_event_local(project_id, event)
+    # Other machines may hold listeners for this project even when this one does not.
+    _event_bus.publish_remote(project_id, event)
 
 
 # 8a665a03 -- the ACCOUNT stream. ``_TASK_LISTENERS`` is keyed by project_id and a dashboard

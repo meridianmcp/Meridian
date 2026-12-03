@@ -603,16 +603,35 @@ def test_check_version_raises_version_unknown_when_not_an_object(body: bytes) ->
     assert info.value.code == "version_unknown"
 
 
-def test_roles_returns_list_from_user_roles_endpoint() -> None:
-    transport = FakeTransport(lambda _call: reply(200, [{"name": "fixture-role"}]))
+LIVE_ROLE_OBJECT = {
+    "user": 2,
+    "username": "meridian-reader",
+    "roles": {"part": ["view"], "admin": None},
+    "permissions": {},
+    "is_staff": False,
+    "is_superuser": False,
+}
+
+
+def test_roles_returns_the_role_object_from_user_roles_endpoint() -> None:
+    transport = FakeTransport(lambda _call: reply(200, LIVE_ROLE_OBJECT))
     client = InvenTreeClient(BASE, TOKEN, transport=transport)
-    assert client.roles() == [{"name": "fixture-role"}]
+    assert client.roles() == LIVE_ROLE_OBJECT
     assert transport.calls[0].url == f"{BASE}/api/user/roles/"
 
 
-def test_roles_non_list_response_is_bad_response() -> None:
-    # VERIFY-LIVE: the roles response shape is unconfirmed; this pins the current contract.
-    client = InvenTreeClient(BASE, TOKEN, transport=FakeTransport(lambda _c: reply(200, {"roles": {}})))
+@pytest.mark.parametrize(
+    "payload",
+    [
+        [{"name": "fixture-role"}],  # a bare list is not the object InvenTree 1.7.2 returns
+        {"username": "x", "roles": ["part"]},  # roles must be a map from role to permissions
+        {"username": "x", "is_superuser": False},  # roles key missing
+        "a string",
+        None,
+    ],
+)
+def test_roles_that_is_not_the_role_object_is_bad_response(payload: object) -> None:
+    client = InvenTreeClient(BASE, TOKEN, transport=FakeTransport(lambda _c: reply(200, payload)))
     with pytest.raises(InvenTreeError) as info:
         client.roles()
     assert info.value.code == "bad_response"

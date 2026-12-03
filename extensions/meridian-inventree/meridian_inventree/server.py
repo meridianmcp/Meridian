@@ -43,6 +43,7 @@ SERVER_NAME: Final[str] = "meridian-inventree"
 ENV_URL: Final[str] = "INVENTREE_URL"
 ENV_TOKEN: Final[str] = "INVENTREE_TOKEN"
 ENV_STATE: Final[str] = "MERIDIAN_INVENTREE_STATE"
+ENV_READ_ONLY: Final[str] = "MERIDIAN_INVENTREE_READ_ONLY"
 PLANS_SUBDIR: Final[str] = "plans"
 AUDIT_FILE: Final[str] = "audit.jsonl"  # the same log approve_cli and run_plan append to
 EXIT_CONFIG: Final[int] = 2
@@ -57,6 +58,12 @@ INSTRUCTIONS: Final[str] = (
     "plan of write operations and writes nothing. No tool here approves or runs a plan: the "
     "owner approves in a terminal, and only then can the plan run. Use inventree_plan_status "
     "to see a plan's state."
+)
+# Read-only mode (MERIDIAN_INVENTREE_READ_ONLY=1) does not register inventree_propose, so the
+# instructions must not mention it.
+INSTRUCTIONS_READ_ONLY: Final[str] = (
+    "Read tools query one InvenTree instance and write nothing. This server is read-only: "
+    "it has no write planning and no way to change InvenTree."
 )
 
 # Open item 2 in docs/plans/inventree-mcp-plan.md: the owner has not named the InvenTree
@@ -82,6 +89,7 @@ class Config:
     base_url: str
     token: str = field(repr=False)
     state_dir: Path
+    read_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -129,7 +137,34 @@ def load_config(environ: Mapping[str, str]) -> Config:
     raw_state = environ.get(ENV_STATE, "").strip()
     state_dir = (Path(raw_state).expanduser() if raw_state else default_state_dir(environ)).resolve()
     _refuse_state_in_repo(state_dir)
-    return Config(base_url=base_url, token=token, state_dir=state_dir)
+    return Config(
+        base_url=base_url,
+        token=token,
+        state_dir=state_dir,
+        read_only=_read_only_flag(environ),
+    )
+
+
+_TRUE_VALUES: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
+_FALSE_VALUES: Final[frozenset[str]] = frozenset({"", "0", "false", "no", "off"})
+
+
+def _read_only_flag(environ: Mapping[str, str]) -> bool:
+    """Parse MERIDIAN_INVENTREE_READ_ONLY. Anything other than a known value is refused.
+
+    A typo must not quietly leave write planning on, so an unknown value stops startup.
+    The message names the variable and never echoes the value.
+    """
+    raw = environ.get(ENV_READ_ONLY, "").strip().lower()
+    if raw in _TRUE_VALUES:
+        return True
+    if raw in _FALSE_VALUES:
+        return False
+    raise ConfigError(
+        "bad_read_only",
+        f"{ENV_READ_ONLY} must be 1 to serve read tools only, or 0 (or unset) to allow write "
+        "planning. Any other value is refused.",
+    )
 
 
 def _repo_root(start: Path) -> Path | None:
@@ -284,7 +319,8 @@ def _check_version(rt: Runtime) -> dict[str, Any]:
 
 
 def _register(rt: Runtime) -> tuple[FastMCP, dict[str, Callable[..., Any]]]:
-    mcp = FastMCP(SERVER_NAME, instructions=INSTRUCTIONS)
+    instructions = INSTRUCTIONS_READ_ONLY if rt.config.read_only else INSTRUCTIONS
+    mcp = FastMCP(SERVER_NAME, instructions=instructions)
     tools: dict[str, Callable[..., Any]] = {}
 
     def tool(name: str, *, read_only: bool) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
@@ -349,10 +385,14 @@ def _register(rt: Runtime) -> tuple[FastMCP, dict[str, Callable[..., Any]]]:
         """Read the InvenTree version and report whether writes are allowed. Read only."""
         return _guard("inventree_check_version", lambda: _check_version(rt))
 
-    @tool("inventree_propose", read_only=False)
-    def inventree_propose(operations: list[dict[str, Any]]) -> dict[str, Any]:
-        """Validate write operations, read the live state each one would change, and store a plan. Nothing is written to InvenTree. Each operation is {"op", "client_key", "params"}; op is create_part, update_part, create_location, create_stock_item, transfer_stock or adjust_stock_quantity. A plan holds at most 50 operations. The owner must approve the plan in a terminal before it can run."""
-        return _guard("inventree_propose", lambda: _propose(rt, operations))
+    # Read-only mode leaves write planning out of the tool list entirely, so a tunnel that
+    # exposes this server cannot even propose a plan.
+    if not rt.config.read_only:
+
+        @tool("inventree_propose", read_only=False)
+        def inventree_propose(operations: list[dict[str, Any]]) -> dict[str, Any]:
+            """Validate write operations, read the live state each one would change, and store a plan. Nothing is written to InvenTree. Each operation is {"op", "client_key", "params"}; op is create_part, update_part, create_location, create_stock_item, transfer_stock or adjust_stock_quantity. A plan holds at most 50 operations. The owner must approve the plan in a terminal before it can run."""
+            return _guard("inventree_propose", lambda: _propose(rt, operations))
 
     @tool("inventree_plan_status", read_only=True)
     def inventree_plan_status(plan_id: str) -> dict[str, Any]:
@@ -394,7 +434,11 @@ def _startup_line(rt: Runtime) -> str:
         return f"{prefix} InvenTree version check failed ({exc.code}); writes are refused until it passes"
     reported = _reported_version(data)
     allowed = version_supported(reported, SUPPORTED_VERSION_PREFIXES)
-    return f"{prefix} InvenTree reports version {reported or 'unknown'}; writes {'allowed' if allowed else 'refused'}"
+    if rt.config.read_only:
+        mode = "read-only mode, no write planning"
+    else:
+        mode = f"writes {'allowed' if allowed else 'refused'}"
+    return f"{prefix} InvenTree reports version {reported or 'unknown'}; {mode}"
 
 
 def _serve_stdio(mcp: FastMCP) -> None:
