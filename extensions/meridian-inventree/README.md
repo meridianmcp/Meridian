@@ -16,8 +16,19 @@ An MCP server for one InvenTree instance, over its REST API.
 | `INVENTREE_URL` | yes | Base URL of the instance. Must be `https`, or `http` for `127.0.0.1` or `localhost`. Requests go only to this origin. |
 | `INVENTREE_TOKEN` | yes | API token for an InvenTree user. Environment only in v1. Never write it to a file in the repo or paste it into chat. Use a read-only user's token for the agent-facing server, and the write-capable token only in the owner's executor. See [the boundary](#what-approval-does-and-does-not-protect-against). |
 | `MERIDIAN_INVENTREE_STATE` | no | Folder for plans and the audit log. Default: `%LOCALAPPDATA%\meridian\inventree` on Windows, `$XDG_STATE_HOME/meridian/inventree` (or `~/.local/state/meridian/inventree`) elsewhere. It must be outside the repository, and the server refuses a path inside one. |
+| `MERIDIAN_INVENTREE_READ_ONLY` | no | `1` serves the read tools only: `inventree_propose` is not registered, so the server cannot even store a plan. `0` or unset keeps write planning. Any other value stops startup, and the value is not echoed. The Meridian tunnel uses `1`. |
 
 A missing `INVENTREE_URL` or `INVENTREE_TOKEN` prints one line to stderr and exits with code 2. Nothing is served.
+
+## Read-only mode
+
+Set `MERIDIAN_INVENTREE_READ_ONLY=1` for any host that exposes this server to a remote agent, such as the Meridian tunnel. The tool list then has nine tools, all of them reads or local plan-status reads. The startup line says `read-only mode, no write planning`. The non-secret settings (`INVENTREE_URL` and the mode flag) can sit in the host's plugin configuration. `INVENTREE_TOKEN` must not: it belongs in the environment of the process that starts the server.
+
+The nine tools are `inventree_search_parts`, `inventree_get_part`, `inventree_list_categories`, `inventree_search_stock`, `inventree_get_stock_item`, `inventree_list_locations`, `inventree_roles`, `inventree_check_version` and `inventree_plan_status`. The last one reads only the local plan store.
+
+`inventree_roles` reports `is_superuser`. A superuser token can change anything the instance allows, so check that flag before connecting a token to a tunnel.
+
+**Live check, InvenTree 1.7.2 (API version 570), 2026-11-16.** Over stdio, with a read-only user (view rules on part, part category, stock and stock location, no add, change or delete). Default mode lists 10 tools, and `inventree_propose` is refused with `version_unsupported`. Read-only mode lists 9 tools. `GET /api/user/roles/` returns the role object described in the client, not a list, and the read tools return data. A raw `POST /api/part/` with the read-only token returns 403.
 
 ## Run
 

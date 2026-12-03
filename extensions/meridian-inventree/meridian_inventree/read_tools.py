@@ -126,8 +126,18 @@ def list_locations(
 
 
 def roles(client: InvenTreeClient) -> dict[str, Any]:
-    """Return the roles of the token's user (GET /api/user/roles/)."""
-    return {"roles": client.roles()}
+    """Return the token user's roles and superuser flags (GET /api/user/roles/).
+
+    is_superuser is reported on purpose: a superuser token can do anything the instance allows,
+    so the owner should see it before the token is connected to a tunnel.
+    """
+    data = client.roles()
+    return {
+        "username": data.get("username"),
+        "is_staff": data.get("is_staff"),
+        "is_superuser": data.get("is_superuser"),
+        "roles": data["roles"],
+    }
 
 
 def _limit(limit: int) -> tuple[int, list[str]]:

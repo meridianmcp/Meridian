@@ -186,8 +186,11 @@ def test_send_message_publishes_to_redis_when_configured(monkeypatch):
                 db, pid, s2["id"], "run_tool payload here", from_session_id=s1["id"], kind="run_tool",
             )
 
-            assert len(fake.published) == 1
-            channel, data = fake.published[0]
+            # Project events from the cross-machine bus share this client, so count
+            # only the session-message channel this test is about.
+            message_publishes = [p for p in fake.published if p[0].startswith("meridian:messages:")]
+            assert len(message_publishes) == 1
+            channel, data = message_publishes[0]
             assert channel == f"meridian:messages:{s2['id']}"
             pushed = json.loads(data)
             # The pushed content IS the real persisted DB row, not a stub.

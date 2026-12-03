@@ -205,13 +205,17 @@ class InvenTreeClient:
             raise InvenTreeError("version_unknown", "InvenTree /api/ did not return a JSON object")
         return data
 
-    def roles(self) -> list[Any]:
-        """GET /api/user/roles/ and return the role list."""
-        # VERIFY-LIVE: the plan assumes this endpoint returns a JSON list. Confirm the shape
-        # against the pinned instance's /api-doc/ before the read path depends on it.
+    def roles(self) -> dict[str, Any]:
+        """GET /api/user/roles/ and return the token user's role object.
+
+        Confirmed against InvenTree 1.7.2 (users/serializers.py, RoleSerializer) and a live
+        instance: the body is an object with user, username, roles (a map from role name to a
+        list of permissions, or null), permissions, is_staff and is_superuser. A list is not
+        that shape, so it is refused.
+        """
         data = self.get("/api/user/roles/")
-        if not isinstance(data, list):
-            raise InvenTreeError("bad_response", "GET /api/user/roles/ did not return a list (VERIFY-LIVE)")
+        if not isinstance(data, dict) or not isinstance(data.get("roles"), dict):
+            raise InvenTreeError("bad_response", "GET /api/user/roles/ did not return the role object")
         return data
 
     def _url(self, path: str, params: Mapping[str, Any] | None = None) -> str:
