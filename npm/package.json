@@ -31,6 +31,6 @@
     "better-sqlite3": "^13.0.3",
     "chrome-launcher": "^1.2.2",
     "chrome-remote-interface": "^0.34.0",
-    "ws": "^8.22.0"
+    "ws": "^8.23.1"
   }
 }
