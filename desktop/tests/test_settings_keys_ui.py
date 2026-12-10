@@ -47,6 +47,7 @@ GROUP_ORDER = (
     "settings-group-client-setup",
     "settings-group-tools",
     "settings-group-connections",
+    "settings-group-remote-servers",
     "settings-group-gpu-hosts",
     "settings-group-limits",
     "settings-group-diagnostics",
@@ -57,6 +58,7 @@ GROUP_TITLES = (
     "Client setup",
     "MCP tools",
     "Connections",
+    "Remote servers",
     "GPU hosts over SSH",
     "Limits",
     "Diagnostics (logs)",
@@ -170,7 +172,7 @@ def _seed(settings_path, backend, *, names=("OpenAI", "Anthropic"), value_for=No
 # ----------------------------------------------------------- Settings groups
 
 
-def test_the_eight_settings_groups_are_in_the_requested_order(qtbot, settings_path):
+def test_the_settings_groups_are_in_the_requested_order(qtbot, settings_path):
     tab = _tab(qtbot, settings_path, KeyringSecretStore(backend=MemoryKeyring()))
 
     assert _group_names(tab) == list(GROUP_ORDER)
@@ -477,6 +479,8 @@ def test_the_search_box_sits_above_the_key_cards_and_says_what_it_is_for(qtbot, 
     _seed(settings_path, backend, names=("OpenAI",), value_for="OpenAI")
     tab = _keys_tab(qtbot, settings_path, KeyringSecretStore(backend=backend))
     _show_keys_at_1280(qtbot, tab)
+    tab.findChild(QPushButton, "keys-list-toggle").click()  # the list starts collapsed
+    qtbot.waitUntil(lambda: _search_box(tab).isVisible(), timeout=5000)
 
     search = _search_box(tab)
     assert search.placeholderText() == "Search keys"
@@ -681,6 +685,7 @@ def test_no_label_or_button_on_the_keys_tab_is_clipped_at_1280_px(qtbot, setting
     _seed(settings_path, backend, names=("OpenAI", "Anthropic"), value_for="OpenAI")
     tab = _keys_tab(qtbot, settings_path, KeyringSecretStore(backend=backend))
     _show_keys_at_1280(qtbot, tab)
+    tab.findChild(QPushButton, "keys-list-toggle").click()  # the list starts collapsed
     # Each card's controls sit behind its Details button, so open the two named cards before the walk. Only visible
     # widgets are checked, and an opened card's controls are visible.
     for key in ("openai", "anthropic"):

@@ -72,6 +72,7 @@ Security notes:
 from __future__ import annotations
 
 import base64
+import os
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
@@ -80,13 +81,16 @@ from . import (
     annotate,
     artifact_registry,
     classify,
+    code_search,
     derived_cache,
     file_inspector,
     fingerprint,
+    log_format,
     outputs_local,
     provenance,
     provenance_status,
     research_evidence,
+    roots,
     run_manifest,
     search,
 )
@@ -244,6 +248,113 @@ def search_outputs(
         max_seconds=max_seconds,
         subtree=subtree,
     )
+
+
+@mcp.tool()
+def list_registered_roots() -> dict[str, Any]:
+    """List the pre-registered outputs roots this server can search by name.
+
+    Roots come from the JSON file named by the MERIDIAN_OUTPUTS_ROOTS environment
+    variable (see roots.py). Each entry reports whether its directory exists on
+    this host right now. With no registry file set, the list is empty.
+    """
+    try:
+        registry = roots.load_registry()
+    except roots.RootError as exc:
+        return {"error": str(exc), "registry_file": roots.registry_path(), "roots": []}
+    return {
+        "registry_file": roots.registry_path(),
+        "roots": [
+            {"name": name, "path": path, "exists": os.path.isdir(path)}
+            for name, path in sorted(registry.items())
+        ],
+    }
+
+
+@mcp.tool()
+def search_registered(
+    root: str,
+    query: str,
+    limit: int = 10,
+    include_archival: bool = True,
+    max_seconds: float | None = outputs_local.DEFAULT_REBUILD_BUDGET_SECONDS,
+    subtree: str | None = None,
+) -> dict[str, Any]:
+    """BM25 search over a pre-registered outputs root, named by ``root``.
+
+    Same behaviour and response as ``search_outputs``, except that the directory
+    comes from the registry instead of the caller. This tool cannot be pointed at
+    an unregistered directory. Use ``list_registered_roots`` to see the names. On
+    an unknown or missing root the response is ``{"error": ..., "root": ...}``
+    with empty ``hits``. A successful response carries ``"root"``.
+    """
+    try:
+        outputs_dir = roots.resolve_root(root)
+    except roots.RootError as exc:
+        return {"error": str(exc), "root": root, "hits": []}
+    result = search.search_outputs(
+        outputs_dir,
+        query,
+        limit=limit,
+        include_archival=include_archival,
+        max_seconds=max_seconds,
+        subtree=subtree,
+    )
+    result["root"] = root
+    return result
+
+
+@mcp.tool()
+def search_code_registered(root: str, query: str, limit: int = 10) -> dict[str, Any]:
+    """BM25 search over the source code in a pre-registered root, named by ``root``.
+
+    This is the code leg of the search server. ``search_registered`` covers
+    outputs data and prose. This tool ranks source files (for example .py, .ts,
+    .md, .toml) by keyword and returns up to three matching lines per file. It
+    skips VCS data, caches, virtual environments and secret-shaped files. The
+    index lives in the root as ``.meridian-code-index`` and is rebuilt only when
+    files change. On an unknown or missing root the response is
+    ``{"error": ..., "root": ...}`` with empty ``hits``.
+    """
+    try:
+        code_dir = roots.resolve_root(root)
+    except roots.RootError as exc:
+        return {"error": str(exc), "root": root, "hits": []}
+    try:
+        result = code_search.search_code(code_dir, query, limit=limit)
+    except code_search.CodeSearchError as exc:
+        return {"error": str(exc), "root": root, "hits": []}
+    result["root"] = root
+    return result
+
+
+@mcp.tool()
+def inspect_log_registered(root: str, path: str, max_records: int = 20) -> dict[str, Any]:
+    """Detect the format of a log or other line-oriented text file under a registered root,
+    and report how much of it parses into records.
+
+    Each record has a timestamp (normalised to ISO 8601 when it can be), a level,
+    a logger and thread when the line shows them, a message, ``key=value`` fields,
+    and a count of continuation lines (for example stack-trace lines). The raw
+    lines are kept. Files with no timestamps are read as plain text, one record per
+    line. ``path`` is relative to the root and must stay inside it. The response
+    holds ``detection`` (the chosen format), ``coverage`` (counts over the whole file),
+    and up to ``max_records`` sample records. The rules are in ``log_format.py``.
+    """
+    try:
+        base = roots.resolve_root(root)
+    except roots.RootError as exc:
+        return {"error": str(exc), "root": root}
+    base_real = os.path.realpath(base)
+    target = os.path.realpath(os.path.join(base_real, path))
+    if not (target == base_real or target.startswith(base_real + os.sep)):
+        return {"error": "path must stay inside the registered root", "root": root, "path": path}
+    if not os.path.isfile(target):
+        return {"error": f"not a file: {path}", "root": root, "path": path}
+    result = log_format.inspect_file(target, max_records=max(0, min(int(max_records), 200)))
+    result["root"] = root
+    result["path"] = path
+    return result
 
 
 @mcp.tool()
@@ -613,6 +724,12 @@ def get_provenance_status(outputs_dir: str, path: str) -> dict[str, Any]:
     Args:
       outputs_dir:  Absolute path to the outputs directory.
       path:         The output file to look up.
+
+    Raises:
+      ledger_io.LedgerCorruptError: the provenance ledger cannot be read (a
+      corrupt file, or a row that is not an object). The fingerprint ledger never
+      raises here: it is reported as ``script_staleness`` with ``is_stale`` ``None``
+      and ``error="ledger_unreadable"``.
 
     Returns:
       {error: ...} if outputs_dir/path are missing. Otherwise always

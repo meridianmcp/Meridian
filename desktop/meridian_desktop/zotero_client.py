@@ -246,13 +246,15 @@ def _year(date: str) -> str:
 
 @dataclass(frozen=True)
 class ZoteroItem:
-    """One search result. ``year`` is empty when the item has no year."""
+    """One search result. ``year`` is empty when the item has no year. ``collections`` holds the keys of the
+    collections the item is in, and is empty when it is in none."""
 
     key: str
     title: str
     authors: str
     year: str
     item_type: str
+    collections: tuple[str, ...] = ()
 
 
 def item_from_entry(entry: Mapping[str, Any]) -> ZoteroItem:
@@ -265,7 +267,31 @@ def item_from_entry(entry: Mapping[str, Any]) -> ZoteroItem:
         authors=_authors(fields.get("creators")),
         year=_year(_field(fields.get("date"))),
         item_type=_field(fields.get("itemType")),
+        collections=_collection_keys(fields.get("collections")),
     )
+
+
+def _collection_keys(value: Any) -> tuple[str, ...]:
+    """The collection keys from an item's "collections" list. Anything else is read as no collections."""
+    if not isinstance(value, list):
+        return ()
+    return tuple(key for key in (_field(entry) for entry in value) if key)
+
+
+NO_COLLECTION_TEXT = "No collection"
+
+
+def collection_names_text(item: ZoteroItem, names: Mapping[str, str]) -> str:
+    """The item's collections as names, in the item's order. A collection not in ``names`` shows its key.
+    An item in no collection says so."""
+    if not item.collections:
+        return NO_COLLECTION_TEXT
+    return ", ".join(names.get(key, key) for key in item.collections)
+
+
+def without_collection(items: Sequence[ZoteroItem]) -> list[ZoteroItem]:
+    """The items that are in no collection, in their order."""
+    return [item for item in items if not item.collections]
 
 
 def _items_from_reply(reply: Reply) -> list[ZoteroItem]:

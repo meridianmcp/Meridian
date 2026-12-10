@@ -212,6 +212,9 @@ class Settings:
     # first opened. Off by default, and save() writes the key only when it is on. The check is local: it reads the installed
     # version and installs nothing, and it makes no network call.
     zotero_update_checks: bool = False
+    # Whether loading a keys file replaces a stored key whose value in the file has changed, without asking. Off by default,
+    # and save() writes the key only when it is on. Off means the owner is asked before any stored value changes.
+    keys_auto_change: bool = False
 
 
 # The default of each switch, read from Settings so the two can never drift apart.
@@ -238,9 +241,8 @@ def licence_accepted_for(settings: Settings, notice_sha256: str) -> bool:
 GPU_REFRESH_CHOICES = (0, 60, 300, 900)
 
 # The GPUs tab's saved offer filters: each known key and the type it must have. Any other key is dropped.
-# The free-text name box is not saved: a key pasted into it by mistake must never reach settings.json in plain text.
-# A "name" an older build saved is dropped on load and is gone from the file after the next filter save.
 OFFER_FILTER_TYPES: dict[str, type] = {
+    "name": str,
     "memory_gb": int,
     "tier": str,
     "center": str,
@@ -477,7 +479,7 @@ def _from_mapping(data: Mapping) -> tuple[Settings, list[str]]:
 
     # zotero_force_close_allowed and zotero_update_checks: an absent key means off, with no warning. Only a real true or false
     # is accepted, and any other value is ignored with a warning, so the default holds.
-    for key in ("zotero_force_close_allowed", "zotero_update_checks"):
+    for key in ("zotero_force_close_allowed", "zotero_update_checks", "keys_auto_change"):
         if key in data:
             value = data[key]
             if isinstance(value, bool):
@@ -761,6 +763,9 @@ class SettingsStore:
         if not settings.zotero_update_checks:
             # Off is the default, so the Zotero update-check switch is written only once the owner turns it on.
             del data["zotero_update_checks"]
+        if not settings.keys_auto_change:
+            # Off is the default, so the keys auto-change switch is written only once the owner turns it on.
+            del data["keys_auto_change"]
         if settings.check_updates:
             # On is the default, so a file that never turned the update check off has no such key.
             del data["check_updates"]
@@ -853,9 +858,7 @@ class SettingsStore:
         return updated
 
     def set_gpu_refresh_seconds(self, value: int) -> Settings:
-        """Save the GPUs tab's auto-refresh interval (0 is off). Every other setting this build knows is kept. A top-level
-        key this build does not know is dropped on write, as save() does for every setter, so a token-like key is never
-        written back.
+        """Save the GPUs tab's auto-refresh interval (0 is off). Every other field in the file is kept.
 
         An interval that is not listed raises ValueError. An unreadable file is handled as the other setters handle it.
         """
@@ -870,10 +873,9 @@ class SettingsStore:
         return updated
 
     def set_gpu_offer_filters(self, filters: dict[str, object]) -> Settings:
-        """Save the GPUs tab's offer filters and sort. Every other setting this build knows is kept, and a top-level key
-        this build does not know is dropped on write, as save() does for every setter.
+        """Save the GPUs tab's offer filters and sort. Every other field in the file is kept.
 
-        Filter keys this build does not know are dropped, and a value with the wrong type is dropped too. An unreadable file is
+        Keys this build does not know are dropped, and a value with the wrong type is dropped too. An unreadable file is
         handled as the other setters handle it.
         """
         if self.is_unreadable():
@@ -1013,3 +1015,7 @@ class SettingsStore:
     def set_zotero_update_checks(self, value: bool) -> Settings:
         """Save the Zotero tab's bridge update-check switch. False clears it."""
         return self._set_bool_field("zotero_update_checks", value)
+
+    def set_keys_auto_change(self, value: bool) -> Settings:
+        """Save the keys tab's switch that lets a file load change a stored value without asking. False clears it."""
+        return self._set_bool_field("keys_auto_change", value)

@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -30,20 +31,29 @@ log = logging.getLogger(__name__)
 
 KIND_ENCRYPTED = "encrypted"
 KIND_PLAINTEXT = "plaintext"
-# The word the owner must type before a plaintext file is written. The match is exact: case and spaces count.
+# A plain .env file: one NAME='value' line per key, for tools that read environment files. Every value is readable.
+KIND_DOTENV = "dotenv"
+# The word the owner must type before a plaintext or .env file is written. The match is exact: case and spaces count.
 PLAINTEXT_CONFIRMATION = "PLAINTEXT"
 GIT_ENTRY = ".git"
 TEMP_SUFFIX = ".export-tmp"
 PLAINTEXT_FORMAT = "meridian-keys-plaintext"
 PLAINTEXT_VERSION = 1
 PLAINTEXT_NOTE = "Every value in this file is readable. Anyone who can open the file can read every key."
-# The names the save dialog starts with. They are plain, so the owner can tell the two files apart at a glance.
+# The names the save dialog starts with. They are plain, so the owner can tell the files apart at a glance.
 DEFAULT_FILE_NAMES: dict[str, str] = {
     KIND_ENCRYPTED: "meridian-keys-export-encrypted.json",
     KIND_PLAINTEXT: "meridian-keys-export-plaintext.json",
+    KIND_DOTENV: "meridian-keys-export.env",
 }
+# Environment-variable names are letters, digits and underscores, and cannot start with a digit.
+_ENV_SEPARATORS = re.compile(r"[^A-Za-z0-9]+")
+DOTENV_HEADER = f"# Meridian keys export. {PLAINTEXT_NOTE}\n"
 
-UNKNOWN_KIND_TEXT = "Choose either the encrypted or the plaintext format. Nothing was written."
+UNKNOWN_KIND_TEXT = "Choose the encrypted, plaintext or .env format. Nothing was written."
+ENV_NAME_TEXT = "A key name cannot be made into an environment variable name. Nothing was written."
+ENV_CLASH_TEXT = "Two key names become the same environment variable name. Rename one, then export again. Nothing was written."
+ENV_VALUE_TEXT = "A key value has a single quote or a line break, which a .env file cannot hold. Nothing was written."
 PASSPHRASE_TEXT = f"Use a passphrase of at least {MIN_PASSWORD_LENGTH} characters. Nothing was written."
 NOT_CONFIRMED_TEXT = "A plaintext file needs the word PLAINTEXT typed to confirm. Nothing was written."
 NO_FOLDER_TEXT = "The folder for that file does not exist. Choose a folder that exists. Nothing was written."
@@ -105,9 +115,9 @@ def export_keys(
     ``confirmation`` to be exactly PLAINTEXT_CONFIRMATION. An existing file raises TargetExistsError unless ``overwrite`` is
     True. A refusal raises ExportError with a fixed sentence, and nothing is written. Raises nothing else.
     """
-    if kind not in (KIND_ENCRYPTED, KIND_PLAINTEXT):
+    if kind not in (KIND_ENCRYPTED, KIND_PLAINTEXT, KIND_DOTENV):
         raise ExportError(UNKNOWN_KIND_TEXT)
-    if kind == KIND_PLAINTEXT and confirmation != PLAINTEXT_CONFIRMATION:
+    if kind in (KIND_PLAINTEXT, KIND_DOTENV) and confirmation != PLAINTEXT_CONFIRMATION:
         raise ExportError(NOT_CONFIRMED_TEXT)
     if kind == KIND_ENCRYPTED:
         _check_passphrase(passphrase)
@@ -118,6 +128,9 @@ def export_keys(
         raise ExportError(NONE_TEXT)
     if kind == KIND_ENCRYPTED:
         _write_vault(path, values, passphrase, overwrite=overwrite)
+    elif kind == KIND_DOTENV:
+        # The text is built, and every refusal raised, before the file is written.
+        _write_text_file(path, dotenv_text(values), overwrite=overwrite)
     else:
         _write_plaintext(path, values, overwrite=overwrite)
     log.info("Key export: %d keys written as %s.", len(values), kind)
@@ -207,12 +220,52 @@ def _write_plaintext(target: Path, values: dict[str, str], *, overwrite: bool) -
         "note": PLAINTEXT_NOTE,
         "keys": [{"name": name, "value": value} for name, value in values.items()],
     }
+    _write_text_file(target, json.dumps(document, indent=2, ensure_ascii=False), overwrite=overwrite)
+
+
+def env_name(name: str) -> str:
+    """The environment-variable name for a key name: upper case, with each run of other characters as one underscore.
+
+    ``runpod-s3/aws_access_key_id`` becomes ``RUNPOD_S3_AWS_ACCESS_KEY_ID``. A name with no letters or digits cannot be
+    made into one, and that refusal is raised here.
+    """
+    cleaned = _ENV_SEPARATORS.sub("_", name).strip("_").upper()
+    if not cleaned:
+        raise ExportError(ENV_NAME_TEXT)
+    if cleaned[0].isdigit():
+        cleaned = "_" + cleaned
+    return cleaned
+
+
+def dotenv_text(values: dict[str, str]) -> str:
+    """The .env text for the values: a header line, then one NAME='value' line per key, in name order.
+
+    A single-quoted .env value is read literally by python-dotenv and by the shell, so nothing inside it is expanded. A
+    value with a single quote or a line break cannot be written that way, so it is refused rather than escaped. Two names
+    that map to one variable name are refused too, because one value would silently replace the other.
+    """
+    seen: dict[str, str] = {}
+    lines: list[str] = [DOTENV_HEADER]
+    for name in sorted(values):
+        variable = env_name(name)
+        if variable in seen:
+            raise ExportError(ENV_CLASH_TEXT)
+        seen[variable] = name
+        value = values[name]
+        if "'" in value or "\n" in value or "\r" in value or "\x00" in value:
+            raise ExportError(ENV_VALUE_TEXT)
+        lines.append(f"{variable}='{value}'\n")
+    return "".join(lines)
+
+
+def _write_text_file(target: Path, text: str, *, overwrite: bool) -> None:
+    """Write text to a temporary name beside the target, then move it over the target. A failed write keeps the old file."""
     temp = _temp_path(target)
     _remove_quietly(temp)
     moved = False
     try:
-        with open(temp, "x", encoding="utf-8") as handle:
-            json.dump(document, handle, indent=2, ensure_ascii=False)
+        with open(temp, "x", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
         _move_into_place(temp, target, overwrite=overwrite)
@@ -232,6 +285,7 @@ __all__ = [
     "ExportError",
     "ExportResult",
     "GIT_TEXT",
+    "KIND_DOTENV",
     "KIND_ENCRYPTED",
     "KIND_PLAINTEXT",
     "NONE_TEXT",

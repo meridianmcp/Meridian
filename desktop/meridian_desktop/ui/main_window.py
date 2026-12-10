@@ -57,7 +57,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QThreadPool, Qt, QTimer, Slot
+from PySide6.QtCore import QThreadPool, Qt, Slot
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QApplication,
@@ -88,7 +88,6 @@ from meridian_desktop.instruction_sources import (
 from meridian_desktop.settings_store import HOSTED_MODE, SettingsStore, SettingsUnreadable
 from meridian_desktop.tools_status import ToolsStatus, read_tools_status
 from meridian_desktop.tunnel_status import BAR_CHECKING_TEXT, DEPENDENCY_TEXT, bar_texts, read_tunnel_status
-from meridian_desktop.ui.confirm import ask_yes_no
 from meridian_desktop.ui.connection_bar import ConnectionBar
 from meridian_desktop.ui.delivery import Delivered, shared_delivery
 from meridian_desktop.ui.gpu_jobs_panel import GpuJobsPanel
@@ -96,6 +95,8 @@ from meridian_desktop.ui.gpu_offers_panel import GpuOffersPanel
 from meridian_desktop.ui.home_tab import HomeDeps, HomeTab
 from meridian_desktop.ui.instructions_panel import InstructionsPanel
 from meridian_desktop.ui.config_panel import ConfigPanel
+from meridian_desktop.ui.skills_panel import SkillsPanel
+from meridian_desktop.skills import Skill, load_skills
 from meridian_desktop.config_map import HookRow, hook_rows
 from meridian_desktop.ui.keys_tab import KeysTab
 from meridian_desktop.ui.projects_tab import ProjectsTab, default_sources
@@ -116,14 +117,6 @@ from meridian_desktop.ui.writing_area import WRITING_SECTION, WritingArea
 from meridian_desktop.ui.latex_panel import LatexPanel
 from meridian_desktop.ui.zotero_panel import ZoteroPanel
 from meridian_desktop.version import APP_VERSION
-
-RESTART_APP_TITLE = "Restart the app"
-RESTART_APP_QUESTION = (
-    "Restart the app now to run the code on disk? The window closes and opens again. Save anything open first. "
-    "When it opens again, the launch-time starts run again where you have switched them on in Settings: "
-    "Zotero, the local server and the hosted tunnel. This window closes only after the new copy has kept running "
-    "for a few seconds."
-)
 
 # (tab name, wave that built it). Display order is the tuple order. Each tab is a top-level area: the rest of the
 # areas are cards on Home, the Search tab's kinds, or sections of Settings.
@@ -400,6 +393,16 @@ def _saved_instructions(store: SettingsStore) -> Callable[[str | None], Snapshot
     return read
 
 
+def _saved_skills(store: SettingsStore) -> Callable[[], tuple[Skill, ...]]:
+    """The skills in the owner's folder and in the Meridian checkout saved in Settings. Read on each show. Nothing is written."""
+
+    def read() -> tuple[Skill, ...]:
+        saved = store.load().settings.core_checkout.strip()
+        return load_skills(Path.home(), Path(saved) if saved else None)
+
+    return read
+
+
 def _saved_hooks(store: SettingsStore) -> Callable[[], tuple[tuple[HookRow, ...], str]]:
     """The hooks of the global settings file and of the Meridian checkout saved in Settings. Read on each show.
 
@@ -514,6 +517,8 @@ class MainWindow(QMainWindow):
         )
         # The hooks read for the Hooks and settings view. It reads two small files, and nothing is written.
         self._hooks_read = _saved_hooks(self._store)
+        # The skills read for the Skills view. It reads the small SKILL.md front matter, and nothing is written.
+        self._skills_read = _saved_skills(self._store)
         # Each tunnel check takes the next number. A result with an older number is dropped.
         self._tunnel_generation = 0
         # A plain token that identifies this window's checks. A result carries it, so the window keeps only its own.
@@ -535,25 +540,18 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._connection_bar)
         layout.addLayout(self._build_mode_bar(central))
         # Hidden until the code or the local server changes on disk. Dismiss hides it, and it returns only for a new change.
-        # The strip's local Restart is connected to the Settings local state read once Settings is built, below.
-        self._restart_banner_local = ScopeControls(
-            SCOPE_LOCAL,
-            self._runner_actions,
-            local_gate,
-            prefix="restart-banner-local",
-            offered=(RESTART,),
-            parent=central,
-        )
-        # The startup check of a new copy started by Restart app, while it runs. None otherwise.
-        self._relaunch_watch: app_relaunch.StartupWatch | None = None
-        self._relaunch_timer = QTimer(self)
-        self._relaunch_timer.setInterval(app_relaunch.POLL_INTERVAL_MS)
-        self._relaunch_timer.timeout.connect(self._check_relaunch)
         self._restart_banner = RestartBanner(
             self._restart_watch,
             parent=central,
             restart_app=self._restart_app,
-            server_controls=self._restart_banner_local,
+            server_controls=ScopeControls(
+                SCOPE_LOCAL,
+                self._runner_actions,
+                local_gate,
+                prefix="restart-banner-local",
+                offered=(RESTART,),
+                parent=central,
+            ),
         )
         layout.addWidget(self._restart_banner)
 
@@ -633,12 +631,7 @@ class MainWindow(QMainWindow):
                 # Zotero is a tab of its own: the library search, the save bridge, and the project folder.
                 page = _page_with_label(
                     ZOTERO_SECTION,
-                    ZoteroPanel(
-                        client=self._zotero,
-                        projects=_zotero_projects(self._store, self._sources),
-                        settings=self._store,
-                        parent=self.tabs,
-                    ),
+                    ZoteroPanel(client=self._zotero, projects=_zotero_projects(self._store, self._sources), parent=self.tabs),
                     self.tabs,
                 )
             elif name == "LaTeX":
@@ -647,7 +640,7 @@ class MainWindow(QMainWindow):
             elif name == "Instructions":
                 # The AI instruction files, read-only. Nothing is read on build. The first show and Refresh read them.
                 # The panel has its own heading, so the scroll area keeps its lower part reachable, as Tunnel does.
-                # Two views of one page: the rule files, and the hooks and settings that stay read-only.
+                # Three views of one page: the rule files, the hooks and settings, and the skills. All read-only.
                 rules_tabs = QTabWidget(self.tabs)
                 rules_tabs.setObjectName("instructions-tabs")
                 rules_tabs.addTab(
@@ -655,6 +648,7 @@ class MainWindow(QMainWindow):
                     "Rules",
                 )
                 rules_tabs.addTab(ConfigPanel(self._hooks_read, parent=rules_tabs), "Hooks and settings")
+                rules_tabs.addTab(SkillsPanel(self._skills_read, parent=rules_tabs), "Skills")
                 page = _scroll_page(rules_tabs, self.tabs)
             elif name == "Keys":
                 # The RunPod card and one card per named key. Its RunPod probe runs when the tab is first shown.
@@ -724,8 +718,6 @@ class MainWindow(QMainWindow):
         # A sign-in or sign-out in Settings checks the top bar again at once.
         self._settings_tab.signedInChanged.connect(self._connection_bar.refresh)
         self._connection_bar.signInRequested.connect(self._sign_in_from_bar)
-        # A local Restart from the restart notice reads the Settings local state again, as a Settings Restart does.
-        self._restart_banner_local.actionFinished.connect(self._settings_tab.after_local_action)
         column.addWidget(self._settings_tab)
         # The Writing area sits in Settings, not as a tab: DOCX and Slides, each Not connected with its reason.
         column.addWidget(make_selectable(QLabel(WRITING_SECTION, container)))
@@ -790,49 +782,27 @@ class MainWindow(QMainWindow):
         """Switch to the Settings tab. Home's Settings buttons use this."""
         self.tabs.setCurrentWidget(self._settings_page)
 
+    @Slot()
     def _restart_app(self) -> None:
-        """Ask, then start a new copy of the app on the code now on disk. This window closes only after that copy has
-        stayed running for app_relaunch.STARTUP_HOLD_SECONDS; a copy that exits first leaves this window open."""
-        if self._relaunch_watch is not None:
-            return
-        if not ask_yes_no(self, RESTART_APP_TITLE, RESTART_APP_QUESTION):
+        """Ask, then start a new copy of the app on the code now on disk and close this window. The copy starts first."""
+        answer = QMessageBox.question(
+            self,
+            "Restart the app",
+            "Restart the app now to run the code on disk? The window closes and opens again. Save anything open first.",
+        )
+        if answer != QMessageBox.StandardButton.Yes:
             return
         import sys  # noqa: PLC0415 - read here, where the app is restarted
 
         plan = app_relaunch.relaunch_plan(
             getattr(sys, "frozen", False), sys.executable, sys.argv[1:], app_relaunch.package_parent()
         )
-        child, failure = app_relaunch.start_new_copy(plan)
+        failure = app_relaunch.start_new_copy(plan)
         if failure is not None:
-            QMessageBox.warning(self, RESTART_APP_TITLE, failure)
-            return
-        # The GUI thread is not blocked: the timer polls the new copy until it has stayed running, or has exited.
-        self._relaunch_watch = app_relaunch.StartupWatch(child)
-        self._relaunch_timer.start()
-
-    @Slot()
-    def _check_relaunch(self) -> None:
-        """One poll of the new copy. It quits this app once the copy stayed running, and warns if the copy exited.
-
-        While the local scope is busy (a local action confirmed during the hold, its start question included), the quit
-        waits and the timer keeps polling, so quitting never drops a queued start. It quits once that action has ended."""
-        watch = self._relaunch_watch
-        if watch is None:
-            self._relaunch_timer.stop()
-            return
-        state, text = watch.check()
-        if state == app_relaunch.RUNNING:
-            return
-        if state == app_relaunch.ALIVE and self._restart_banner_local.scope_busy():
-            return
-        self._relaunch_timer.stop()
-        self._relaunch_watch = None
-        if state == app_relaunch.EXITED:
-            QMessageBox.warning(self, RESTART_APP_TITLE, text)
+            QMessageBox.warning(self, "Restart the app", failure)
             return
         QApplication.quit()
 
-    @Slot()
     def _sign_in_from_bar(self) -> None:
         """The top bar's sign-in button: show Settings and start the same browser sign-in as its own button."""
         self._show_settings()

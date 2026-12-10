@@ -54,13 +54,16 @@ _STANDING = re.compile(
 )
 _SECRETS = (
     re.compile(r"\bsk_[A-Za-z0-9_\-]{12,}"),
-    re.compile(r"\bsk-[A-Za-z0-9]{20,}"),
+    # sk-proj-... and sk-ant-api03-... keys contain hyphens, so the body allows them.
+    re.compile(r"\bsk-[A-Za-z0-9_\-]{20,}"),
     re.compile(r"\bghp_[A-Za-z0-9]{20,}"),
+    re.compile(r"\bhf_[A-Za-z0-9]{30,}"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"(?i)\b(?:api[_-]?key|secret|password|token)\b[\"']?\s*[:=]\s*[\"']?([A-Za-z0-9_\-./+]{16,})"),
 )
-# A match that looks like a documented placeholder, such as sk_meridian_YOUR_TOKEN, is not a secret.
-_PLACEHOLDER = re.compile(r"YOUR|EXAMPLE|PLACEHOLDER|[<>{}]|x{4,}", re.IGNORECASE)
+# A match that looks like a documented placeholder, such as sk_meridian_YOUR_TOKEN, is not a secret. YOUR is matched only
+# as YOUR_ in capitals, so a real key such as sk_live_YourProdKey is still redacted.
+_PLACEHOLDER = re.compile(r"(?-i:YOUR_)|EXAMPLE|PLACEHOLDER|[<>{}]|x{4,}", re.IGNORECASE)
 
 
 class Label(StrEnum):
@@ -387,6 +390,37 @@ def write_rule_file(location: str, text: str, editable: tuple[str, ...], backup_
         temp.unlink(missing_ok=True)
         raise RuleFileRefused("The file could not be saved, so the original was left as it was.") from exc
     return backup
+
+
+LOCAL_RULE_NAME = "CLAUDE.local.md"
+LOCAL_RULE_TEMPLATE = (
+    "# CLAUDE.local.md\n"
+    "\n"
+    "Private notes for this project. Claude reads this file in this project only, and git ignores it.\n"
+    "Put personal rules here, not in CLAUDE.md.\n"
+)
+
+
+def create_local_rule_file(location: str, checkout: str | None) -> Path:
+    """Create a project's empty CLAUDE.local.md with a short starter note. It never overwrites an existing file.
+
+    Only the CLAUDE.local.md directly inside the checkout the snapshot read can be created. Returns the new path.
+    """
+    path = Path(location)
+    if checkout is None or path.name != LOCAL_RULE_NAME or _path_key(str(path.parent)) != _path_key(checkout):
+        raise RuleFileRefused("Only this project's CLAUDE.local.md can be created here.")
+    if not Path(checkout).is_dir():
+        raise RuleFileRefused("The project folder is not there, so nothing was created.")
+    if path.exists() or path.is_symlink():
+        raise RuleFileRefused("This file already exists, so nothing was created.")
+    try:
+        with path.open("x", encoding="utf-8", newline="\n") as handle:
+            handle.write(LOCAL_RULE_TEMPLATE)
+    except FileExistsError as exc:
+        raise RuleFileRefused("This file already exists, so nothing was created.") from exc
+    except OSError as exc:
+        raise RuleFileRefused("The file could not be created, so nothing was written.") from exc
+    return path
 
 
 # ----------------------------------------------------------------------------- discovery

@@ -3224,6 +3224,11 @@ async def run_redis_overage_check(db: Any, *, now: "datetime | None" = None) -> 
     import httpx  # noqa: PLC0415
 
     from . import db as db_module  # noqa: PLC0415
+    from . import redis_bridge as _redis_bridge  # noqa: PLC0415
+
+    # Write buffered Redis command counts first, so the budget reads and the
+    # monthly reset below see every command this process has counted.
+    await _redis_bridge.flush_pending_redis_command_counts(db)
 
     now = now or datetime.now(timezone.utc)
     resend_key = _cfg("RESEND_API_KEY")

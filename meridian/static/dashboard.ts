@@ -2,6 +2,7 @@
 // 423f5929 — modules migrated .js → .ts; imports are extensionless so esbuild
 // (resolveExtensions) and tsc (bundler resolution) both resolve the .ts files.
 import "./dashboard-core";
+import { isDashboardLive } from "./dashboard-poll-gate";
 import "./dashboard-utils";
 import "./dashboard-demo";
 import "./dashboard-timeline";
@@ -46,7 +47,7 @@ import { createStore } from "zustand/vanilla";
 import { wireVtabGroups, revealGroupInStrip } from "./dashboard-tabgroups";
 // 8a665a03 -- a repaint must never throw away what the user typed: list views that are
 // rebuilt from a fetch carry their half-written inputs across (see paintKeepingDrafts).
-import { paintKeepingDrafts, hasUnsentDrafts } from "./dashboard-utils";
+import { paintKeepingDrafts, hasUnsentDrafts, paintTabBody, setTabBodyMessage } from "./dashboard-utils";
 // 0c30b989 — the sprint arrow button's "move to next / specific version / defer"
 // glue (endpoints, request bodies, toast, repaint). The popover and the
 // next-version rule it previews (mirrors meridian/versioning.py) are in
@@ -88,6 +89,36 @@ import {
   splitGoalText,
   type GoalParts,
 } from "./dashboard-goal-conflict";
+// Dashboard polls are database work, and a hosted database sleeps only after 10 quiet
+// minutes. A tab nobody is using therefore makes no poll requests (see isDashboardLive).
+let _lastUserActivityAt = Date.now();
+
+function dashboardIsLive(): boolean {
+  return isDashboardLive(document.visibilityState, _lastUserActivityAt, Date.now());
+}
+
+function _onDashboardResume(): void {
+  // Catch up once, so the view is current the moment someone comes back to it.
+  _refreshOnFocus().catch(() => {});
+  refreshHitl();
+}
+
+function _noteUserActivity(): void {
+  const wasLive = dashboardIsLive();
+  _lastUserActivityAt = Date.now();
+  if (!wasLive) _onDashboardResume();
+}
+
+for (const ev of ["pointerdown", "keydown", "scroll", "touchstart"]) {
+  document.addEventListener(ev, _noteUserActivity, { capture: true, passive: true });
+}
+
+// The visibility handlers further down already refresh when a tab comes back, so this one
+// only records the activity.
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") _lastUserActivityAt = Date.now();
+});
+
 ﻿const TABS_KEY = 'meridian.openTabs';
 
 const ACTIVE_PROJECT_KEY = 'meridian.activeProject';
@@ -1892,7 +1923,12 @@ function _armAccountSwitchWatch(loadedEmail: any) {
   // decision_pinned, sprint_item_added, goal_updated, hitl_filed) now drive live
   // section refreshes, and _refreshOnFocus catches new projects on tab focus.
 
-  setInterval(_checkAccountSwitch, 60000);
+  // Hidden or idle tabs skip the backstop check (each one is a /me call, two database
+  // reads). The focus path above still catches a switch when the tab is seen again.
+  setInterval(() => {
+    if (!dashboardIsLive()) return;
+    _checkAccountSwitch();
+  }, 60000);
 
 }
 
@@ -3940,8 +3976,6 @@ function buildTabBody(project: any) {
 
                 <div style="display:flex;gap:6px">
 
-                  <button class="secondary" id="consolidate-decisions-${project.id}" style="padding:3px 10px;font-size:10px" title="Use AI to deduplicate and merge decisions">✨ Consolidate</button>
-
                   <button class="secondary" id="add-pinned-decision-${project.id}" style="padding:3px 10px;font-size:10px">+ Pin</button>
 
                 </div>
@@ -4756,7 +4790,7 @@ function buildTabBody(project: any) {
 
           p._liveFeedInterval = setInterval(() => {
 
-            if (p.activeVtab === 'queue') updateLiveFeed(project.id);
+            if (p.activeVtab === 'queue' && dashboardIsLive()) updateLiveFeed(project.id);
 
             else clearInterval(p._liveFeedInterval);
 
@@ -4906,12 +4940,6 @@ function buildTabBody(project: any) {
       if (el) el.addEventListener('keydown', (e: any) => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') doAddDecision(); });
     });
   }
-
-  const consolidateBtn = document.getElementById(`consolidate-decisions-${project.id}`);
-
-  if (consolidateBtn) consolidateBtn.onclick = () => consolidateDecisions(project.id);
-
-
 
   const saveGoalBtn = document.getElementById(`save-goal-${project.id}`);
   if (saveGoalBtn) saveGoalBtn.onclick = () => saveGoal(project.id);
@@ -5292,7 +5320,7 @@ function scheduleLiveRefresh(projectId: any) {
 
     const panel = state.panels[projectId];
 
-    if (panel && panel.activeVtab === 'live') {
+    if (panel && panel.activeVtab === 'live' && dashboardIsLive()) {
 
       await refreshLiveTab(projectId);
 
@@ -9245,25 +9273,26 @@ async function loadExperimentsTab(projectId: any) {
     refreshBtn.onclick = () => loadExperimentsTab(projectId);
   }
 
-  body.innerHTML = `<div class="empty" style="color:var(--muted)">loading experiments…</div>`;
+  // 962d4480 -- a loading / error / empty message never blanks a body that holds an unsent draft.
+  setTabBodyMessage(body, `<div class="empty" style="color:var(--muted)">loading experiments…</div>`);
 
   let data: any;
   try {
     data = await projectApi(projectId, `/projects/${projectId}/experiments`);
   } catch (e: any) {
-    body.innerHTML = `<div style="color:#f87171;padding:10px">Failed to load experiments: ${escapeHtml((e && e.message) || String(e))}</div>`;
+    setTabBodyMessage(body, `<div style="color:#f87171;padding:10px">Failed to load experiments: ${escapeHtml((e && e.message) || String(e))}</div>`);
     return;
   }
 
   const experiments = data.experiments || [];
   if (experiments.length === 0) {
-    body.innerHTML = `<div style="color:var(--muted);padding:14px;text-align:center;border:1px dashed var(--border);border-radius:4px">
+    setTabBodyMessage(body, `<div style="color:var(--muted);padding:14px;text-align:center;border:1px dashed var(--border);border-radius:4px">
       No experiments tracked yet. Start one with <code>start_experiment_run</code> in your research session.
-    </div>`;
+    </div>`);
     return;
   }
 
-  body.innerHTML = experiments.map((exp: any) => {
+  paintTabBody(body, experiments.map((exp: any) => {
     const statusLabel = escapeHtml(exp.status || 'active');
     const hypothesis = exp.hypothesis
       ? `<div style="padding:0 12px 8px;color:var(--muted);font-size:11px">${escapeHtml(exp.hypothesis)}</div>`
@@ -9281,7 +9310,7 @@ async function loadExperimentsTab(projectId: any) {
         <div class="experiment-runs" id="experiment-runs-${escapeHtml(exp.id)}" style="display:none;border-top:1px solid var(--border);padding:8px 12px"></div>
       </div>
     `;
-  }).join('');
+  }).join(''));
 
   body.querySelectorAll('[data-exp-toggle]').forEach((headerEl: any) => {
     headerEl.onclick = async () => {
@@ -9427,7 +9456,7 @@ async function loadTeamTab(projectId: any) {
 
   const render = async () => {
 
-    body.innerHTML = `<div class="empty" style="color:var(--muted)">loading team summary…</div>`;
+    setTabBodyMessage(body, `<div class="empty" style="color:var(--muted)">loading team summary…</div>`);
 
     const days = parseInt((daySel && daySel.value) || '14', 10);
 
@@ -9439,11 +9468,11 @@ async function loadTeamTab(projectId: any) {
 
       if (humans.length === 0) {
 
-        body.innerHTML = `<div style="color:var(--muted);padding:10px;text-align:center;border:1px dashed var(--border);border-radius:4px">
+        setTabBodyMessage(body, `<div style="color:var(--muted);padding:10px;text-align:center;border:1px dashed var(--border);border-radius:4px">
 
           (no human-attributed activity in the last ${data.period_days}d — set <code>MERIDIAN_HUMAN_ID</code> or pass <code>human_id</code> to register_session)
 
-        </div>`;
+        </div>`);
 
         return;
 
@@ -9651,7 +9680,7 @@ async function loadTeamTab(projectId: any) {
 
 
 
-      body.innerHTML = `
+      paintTabBody(body, `
 
         <section>
 
@@ -9669,13 +9698,13 @@ async function loadTeamTab(projectId: any) {
 
         </section>
 
-        ${decisionsHtml}`;
+        ${decisionsHtml}`);
 
       _wireTabSearch(`team-search-${projectId}`, `team-body-${projectId}`, '.team-card');
 
     } catch (e: any) {
 
-      body.innerHTML = renderProjectLoadError(projectId, 'Team summary unavailable', `/team/summary?project_id=${encodeURIComponent(projectId)}&days=${days}`, e);
+      setTabBodyMessage(body, renderProjectLoadError(projectId, 'Team summary unavailable', `/team/summary?project_id=${encodeURIComponent(projectId)}&days=${days}`, e));
 
       wireProjectLoadRetry(body, projectId);
 
@@ -11003,15 +11032,9 @@ function renderConstitutionWarning(projectId: any) {
 
         ${warn ? `<button class="secondary" id="constitution-archive-${projectId}" style="padding:2px 8px;font-size:10px">Archive oldest ${archiveCount}</button>` : ''}
 
-        <button class="secondary" id="constitution-consolidate-${projectId}" style="padding:2px 8px;font-size:10px">Consolidate now</button>
-
       </div>
 
     </div>`;
-
-  const consolidateBtn = document.getElementById(`constitution-consolidate-${projectId}`);
-
-  if (consolidateBtn) consolidateBtn.onclick = () => consolidateDecisions(projectId);
 
   const archiveBtn = document.getElementById(`constitution-archive-${projectId}`);
 
@@ -11139,10 +11162,24 @@ function initHitlPanel() {
   // isn't open yet (no WS listener) the event is dropped silently.
   // 0b9b12c8 — 10s (was 60s) so a blocking HITL appears promptly even when WS
   // push is missed.
+  // Hidden tabs skip the poll: each tick is database work that keeps the hosted
+  // database awake, and nobody is looking at it (hidden, or idle past the window). A tab that becomes
+  // visible again refreshes once, so nothing waits for the next tick.
   if (_hitlPollTimer) clearInterval(_hitlPollTimer);
-  _hitlPollTimer = setInterval(refreshHitl, 10000);
+  _hitlPollTimer = setInterval(() => {
+    if (!dashboardIsLive()) return;
+    refreshHitl();
+  }, 10000);
+  if (!_hitlVisibilityArmed) {
+    _hitlVisibilityArmed = true;
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') refreshHitl();
+    });
+  }
 
 }
+
+let _hitlVisibilityArmed = false;
 
 
 
@@ -11276,9 +11313,15 @@ async function refreshHitl(_pid?: any) {
 
   if (!bar || !countEl || !list) return;
 
+  // 962d4480 -- refreshes overlap (a hitl_filed burst, a reconnect, a poll that lands on an
+  // event). Each appended the 'recently auto-answered' section after its own repaint, so the
+  // section showed twice. The newest refresh owns the list; an older one stops once stale.
+  const _hitlTok = ((list as any)._hitlRefreshTok = ((list as any)._hitlRefreshTok || 0) + 1);
   try {
 
     const items = await api('/hitl?status=pending&limit=50');
+
+    if ((list as any)._hitlRefreshTok !== _hitlTok) return;
 
     const n = items.length;
 
@@ -11408,6 +11451,7 @@ async function refreshHitl(_pid?: any) {
     try {
 
       const answered = await api('/hitl?status=answered&limit=10');
+      if ((list as any)._hitlRefreshTok !== _hitlTok) return;
 
       const autoHtml = _renderAutoAnsweredHitls(answered);
 
@@ -11970,191 +12014,6 @@ async function addPinnedDecision(projectId: any) {
 
 
 
-async function consolidateDecisions(projectId: any) {
-
-  /** v2.8 — AI consolidation flow for pinned decisions.
-
-   * Shows API key + model modal → calls /decisions/consolidate → shows preview
-
-   * → on confirm calls /decisions-pinned/replace-all. */
-
-  // Step 1: API key + model input modal
-
-  const overlay = document.createElement('div');
-
-  overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.72);z-index:9998;display:flex;align-items:center;justify-content:center';
-
-  overlay.innerHTML = `
-
-    <div style="background:var(--surface-1);border:1px solid var(--border);border-radius:6px;padding:20px;width:480px;max-width:92vw;display:flex;flex-direction:column;gap:12px;box-shadow:0 8px 32px #0008">
-
-      <div style="font-weight:600;font-size:13px;color:var(--accent)">✨ AI Decision Consolidation</div>
-
-      <div style="font-size:11px;color:var(--muted)">Sends your pinned decisions to an LLM to deduplicate and merge. Preview before applying. API key is never stored.</div>
-
-      <div>
-
-        <div style="font-size:10px;color:var(--muted);margin-bottom:4px;font-family:var(--font-mono)">MODEL</div>
-
-        <select id="_consolidate-model" style="width:100%;padding:6px 8px;background:var(--surface-2);border:1px solid var(--border);color:var(--text);border-radius:4px;font-family:var(--font-mono);font-size:11px">
-
-          <option value="claude-haiku-4-5-20251001">Claude Haiku 4.5 (fast, cheap)</option>
-
-          <option value="claude-sonnet-4-6">Claude Sonnet 4.6 (better)</option>
-
-          <option value="gpt-4o-mini">GPT-4o mini</option>
-
-          <option value="gpt-4o">GPT-4o</option>
-
-          <option value="deepseek-chat">DeepSeek Chat</option>
-
-        </select>
-
-      </div>
-
-      <div>
-
-        <div style="font-size:10px;color:var(--muted);margin-bottom:4px;font-family:var(--font-mono)">API KEY</div>
-
-        <input id="_consolidate-key" type="password" placeholder="sk-ant-... / sk-... / sk-..." style="width:100%;padding:6px 8px;background:var(--surface-2);border:1px solid var(--border);color:var(--text);border-radius:4px;font-family:var(--font-mono);font-size:11px;outline:none">
-
-      </div>
-
-      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:4px">
-
-        <button class="secondary" id="_consolidate-cancel" style="padding:5px 14px;font-size:11px">Cancel</button>
-
-        <button class="primary" id="_consolidate-run" style="padding:5px 14px;font-size:11px">Consolidate →</button>
-
-      </div>
-
-    </div>`;
-
-  document.body.appendChild(overlay);
-
-  overlay.addEventListener('click', e => { if (e.target === overlay) overlay.remove(); });
-
-  document.getElementById('_consolidate-cancel')!.onclick = () => overlay.remove();
-
-
-
-  document.getElementById('_consolidate-run')!.onclick = async () => {
-
-    const apiKey = document.getElementById('_consolidate-key')!.value.trim();
-
-    const model = document.getElementById('_consolidate-model')!.value;
-
-    if (!apiKey) { toast('API key required', true); return; }
-
-    const runBtn = document.getElementById('_consolidate-run');
-
-    runBtn!.textContent = 'Working…'; runBtn!.disabled = true;
-
-    try {
-
-      const result = await api(`/projects/${projectId}/decisions/consolidate`, {
-
-        method: 'POST',
-
-        body: JSON.stringify({ api_key: apiKey, model }),
-
-      });
-
-      overlay.remove();
-
-      // Step 2: Preview modal
-
-      const consolidated = result.consolidated || [];
-
-      const previewOverlay = document.createElement('div');
-
-      previewOverlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.72);z-index:9999;display:flex;align-items:center;justify-content:center';
-
-      const previewHtml = consolidated.map((d: any) => {
-
-        const cat = (d.category || 'TECHNICAL').toUpperCase();
-
-        const color = _DECISION_CATEGORY_COLORS[cat] || _DECISION_CATEGORY_COLORS.TECHNICAL;
-
-        return `<div style="background:var(--surface-2);border-left:4px solid ${color};border-radius:4px;padding:8px 10px;margin-bottom:8px">
-
-          <div style="display:flex;gap:8px;align-items:center;margin-bottom:4px">
-
-            <span style="background:${color}22;color:${color};font-size:9px;font-weight:700;padding:1px 5px;border-radius:3px">${escapeHtml(cat)}</span>
-
-            <span style="color:var(--accent);font-weight:600;font-size:12px">${escapeHtml(d.title || '')}</span>
-
-          </div>
-
-          <div style="color:var(--text);font-size:11px;white-space:pre-wrap">${escapeHtml(d.body || '')}</div>
-
-        </div>`;
-
-      }).join('');
-
-      previewOverlay.innerHTML = `
-
-        <div style="background:var(--surface-1);border:1px solid var(--border);border-radius:6px;padding:20px;width:620px;max-width:92vw;max-height:80vh;display:flex;flex-direction:column;gap:12px;box-shadow:0 8px 32px #0008">
-
-          <div style="font-weight:600;font-size:13px;color:var(--accent)">Preview — ${consolidated.length} decisions (was ${result.original_count})</div>
-
-          <div style="flex:1;overflow-y:auto;font-family:var(--font-mono)">${previewHtml}</div>
-
-          <div style="color:var(--muted);font-size:10px">This will supersede all ${result.original_count} existing decisions and create ${consolidated.length} new ones.</div>
-
-          <div style="display:flex;gap:8px;justify-content:flex-end">
-
-            <button class="secondary" id="_preview-cancel" style="padding:5px 14px;font-size:11px">Cancel</button>
-
-            <button class="primary" id="_preview-apply" style="padding:5px 14px;font-size:11px">Apply →</button>
-
-          </div>
-
-        </div>`;
-
-      document.body.appendChild(previewOverlay);
-
-      previewOverlay.addEventListener('click', e => { if (e.target === previewOverlay) previewOverlay.remove(); });
-
-      document.getElementById('_preview-cancel')!.onclick = () => previewOverlay.remove();
-
-      document.getElementById('_preview-apply')!.onclick = async () => {
-
-        const applyBtn = document.getElementById('_preview-apply');
-
-        applyBtn!.textContent = 'Applying…'; applyBtn!.disabled = true;
-
-        try {
-
-          await api(`/projects/${projectId}/decisions-pinned/replace-all`, {
-
-            method: 'POST',
-
-            body: JSON.stringify({ decisions: consolidated }),
-
-          });
-
-          previewOverlay.remove();
-
-          toast(`Consolidated: ${consolidated.length} decisions applied`);
-
-          loadPinnedDecisions(projectId);
-
-        } catch (e: any) { toast('Apply failed: ' + e.message, true); applyBtn!.textContent = 'Apply →'; applyBtn!.disabled = false; }
-
-      };
-
-    } catch (e: any) {
-
-      runBtn!.textContent = 'Consolidate →'; runBtn!.disabled = false;
-
-      toast('Consolidation failed: ' + e.message, true);
-
-    }
-
-  };
-
-}
 
 
 
@@ -13358,7 +13217,9 @@ function handleWsEvent(projectId: any, event: any) {
     scheduleLiveRefresh(projectId);
     return;
   }
-  if (event.type === 'hitl_filed') {
+  // 962d4480 -- an answer or dismissal made elsewhere repaints the HITL surfaces too, so the
+  // card (and any draft typed into it) goes at once instead of at the next 10 s poll.
+  if (event.type === 'hitl_filed' || event.type === 'hitl_answered' || event.type === 'hitl_dismissed') {
 
     refreshHitl();
 
@@ -14125,4 +13986,4 @@ function toggleExpand(id: any) {
 
 // --- ITEM 4 esbuild: re-expose top-level symbols as globals so inline
 // handlers and cross-file references keep resolving after IIFE bundling.
-try { Object.assign(window, { loadCodeIntelTab, _initCodeIntelTabVisibility, hideHostedAdminControls, ensureSignOutLink, ensureWorkspaceSwitcher, getActiveWorkspaceRole, showConnectDbModal, showLocalServerControls, _summarizeApiErrorText, _projectLoadErrorInfo, wireProjectLoadRetry, renderProjectLoadError, recordProjectLoadError, clearProjectLoadError, renderProjectLoadAlert, retryProjectSurface, syncSidebarActiveProject, autosizeGoalField, githubIconSvg, getConstitutionLimit, loadProjectSettings, saveProjectSettings, loadExecutorRulesSection, loadTunnelPluginsSection, _demoTourDone, _demoTourSavedStep, _demoTourSaveStep, _demoTourMarkDone, _demoTourClose, _tourActivateVtab, startDemoTour, resumeDemoTour, api, projectApi, loadServerConfig, _armAccountSwitchWatch, _refreshOnFocus, _checkAccountSwitch, _showAccountSwitchBanner, updateGitHubConnectionIndicator, _updateConnectionIndicator, checkGitStatus, _doRestart, loadConfig, loadProjects, _makeProjectItem, openTab, closeTab, saveTabs, renderTabs, _makeTabEl, _openTabMenu, _setProjectIcon, _renameProject, _makeSubproject, _detachSubproject, _deleteProject, activateTab, buildTabBody, scheduleLiveRefresh, initLiveAutoRefresh, loadLiveTab, refreshLiveTab, wireSprintAddEnter, sprintAction, sprintArchive, filterBackburner, sprintPushPrompt, sprintFeedback, sprintFeedbackNote, sprintItemEdit, sprintItemNotesEdit, sprintItemResourcesEdit, resourceChipClick, sprintResetPending, addSprintItemFromInput, cacheMostRecentSession, renderLiveSessions, endLiveSession, openTimelineForSession, renderLiveQueue, addLiveTask, cancelLiveTask, showCopyPreview, wireClaudeLaunchPanel, stampHandoffTs, populateSessionDropdown, loadTimeline, _renderTimelineLog, loadDocsTab, normalizeNotifyTarget, displayNotifyTarget, osExecutorHintBanner, showFailoverBannerIfNeeded, suggestNtfyTopic, loadHitlTab, loadTeamTab, updateLiveFeed, loadRecentSessions, loadMilestones, loadRecentRuns, loadQueue, renderSearchResults, wireQueueSectionToggles, refreshTab, refreshGoal, parseDecisionsBlob, renderConstitutionWarning, _hitlBadgeClick, initHitlPanel, setVtabCountBadge, refreshProjectCountBadges, refreshHitl, _hitlAnswer, _hitlDismiss, loadPinnedDecisions, supersedePinnedDecision, addPinnedDecision, consolidateDecisions, renderDecisionsTable, wireGoalPreviewToggle, saveGoal, saveNorthStar, saveSprint, _sessionPresenceDot, refreshSessions, refreshTasks, renderTasks, _loadMoreTasks, renderTaskRow, deleteTaskRow, renderHitlRow, wireHitlRow, appendToGoal, hitlReply, hitlExecute, connectWs, connectAccountWs, handleAccountEvent, dismissEmptyAccountWizard, refreshDecisionsLog, handleWsEvent, restoreTabs, toggleExpand, flattenHierarchy, eligibleParents, state }); } catch (e: any) {}
+try { Object.assign(window, { loadCodeIntelTab, _initCodeIntelTabVisibility, hideHostedAdminControls, ensureSignOutLink, ensureWorkspaceSwitcher, getActiveWorkspaceRole, showConnectDbModal, showLocalServerControls, _summarizeApiErrorText, _projectLoadErrorInfo, wireProjectLoadRetry, renderProjectLoadError, recordProjectLoadError, clearProjectLoadError, renderProjectLoadAlert, retryProjectSurface, syncSidebarActiveProject, autosizeGoalField, githubIconSvg, getConstitutionLimit, loadProjectSettings, saveProjectSettings, loadExecutorRulesSection, loadTunnelPluginsSection, _demoTourDone, _demoTourSavedStep, _demoTourSaveStep, _demoTourMarkDone, _demoTourClose, _tourActivateVtab, startDemoTour, resumeDemoTour, api, projectApi, loadServerConfig, _armAccountSwitchWatch, _refreshOnFocus, _checkAccountSwitch, _showAccountSwitchBanner, updateGitHubConnectionIndicator, _updateConnectionIndicator, checkGitStatus, _doRestart, loadConfig, loadProjects, _makeProjectItem, openTab, closeTab, saveTabs, renderTabs, _makeTabEl, _openTabMenu, _setProjectIcon, _renameProject, _makeSubproject, _detachSubproject, _deleteProject, activateTab, buildTabBody, scheduleLiveRefresh, initLiveAutoRefresh, loadLiveTab, refreshLiveTab, wireSprintAddEnter, sprintAction, sprintArchive, filterBackburner, sprintPushPrompt, sprintFeedback, sprintFeedbackNote, sprintItemEdit, sprintItemNotesEdit, sprintItemResourcesEdit, resourceChipClick, sprintResetPending, addSprintItemFromInput, cacheMostRecentSession, renderLiveSessions, endLiveSession, openTimelineForSession, renderLiveQueue, addLiveTask, cancelLiveTask, showCopyPreview, wireClaudeLaunchPanel, stampHandoffTs, populateSessionDropdown, loadTimeline, _renderTimelineLog, loadDocsTab, normalizeNotifyTarget, displayNotifyTarget, osExecutorHintBanner, showFailoverBannerIfNeeded, suggestNtfyTopic, loadHitlTab, loadTeamTab, updateLiveFeed, loadRecentSessions, loadMilestones, loadRecentRuns, loadQueue, renderSearchResults, wireQueueSectionToggles, refreshTab, refreshGoal, parseDecisionsBlob, renderConstitutionWarning, _hitlBadgeClick, initHitlPanel, setVtabCountBadge, refreshProjectCountBadges, refreshHitl, _hitlAnswer, _hitlDismiss, loadPinnedDecisions, supersedePinnedDecision, addPinnedDecision, renderDecisionsTable, wireGoalPreviewToggle, saveGoal, saveNorthStar, saveSprint, _sessionPresenceDot, refreshSessions, refreshTasks, renderTasks, _loadMoreTasks, renderTaskRow, deleteTaskRow, renderHitlRow, wireHitlRow, appendToGoal, hitlReply, hitlExecute, connectWs, connectAccountWs, handleAccountEvent, dismissEmptyAccountWizard, refreshDecisionsLog, handleWsEvent, restoreTabs, toggleExpand, flattenHierarchy, eligibleParents, state }); } catch (e: any) {}

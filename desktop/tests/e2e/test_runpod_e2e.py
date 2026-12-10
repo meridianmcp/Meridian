@@ -250,6 +250,8 @@ def test_runpod_panel_end_to_end(qtbot, tmp_path, tmp_path_factory, qapp, monkey
         panel = page.findChild(RunPodPanel, "runpod-panel")
         assert panel is not None
         window.tabs.setCurrentWidget(page)
+        # The keys list starts collapsed, and the RunPod card sits inside it, so open the list first.
+        page.findChild(QPushButton, "keys-list-toggle").click()
 
         # Showing the tab probes the server. Wait for the probe and the start-up key read.
         qtbot.waitUntil(lambda: not panel.busy, timeout=10000)
