@@ -377,7 +377,7 @@ def test_get_project_by_name_tool_descriptions_do_not_promise_substring_match():
 def _option_b_section() -> str:
     text = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8-sig")
     start = text.index("**Option B")
-    end = text.index("The env var takes precedence over the toml value", start)
+    end = text.index("An explicit `project_id` or `project_name` argument always wins", start)
     return text[start:end]
 
 

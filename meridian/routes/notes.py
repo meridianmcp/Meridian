@@ -397,6 +397,75 @@ async def upload_document_endpoint(
     return note
 
 
+@router.get("/projects/{project_id}/paper-sources")
+async def list_paper_sources_endpoint(
+    project_id: str, request: Request, paper_key: str | None = None
+) -> dict[str, Any]:
+    """Where this project's papers live (decision 4efcb687), optionally for one paper_key."""
+    db = await _db(request)
+    if await db_module.get_project(db, project_id) is None:
+        raise HTTPException(status_code=404, detail="project not found")
+    return {"sources": await db_module.list_paper_sources(db, project_id, paper_key)}
+
+
+@router.post("/projects/{project_id}/paper-sources", status_code=201)
+async def add_paper_source_endpoint(
+    project_id: str, payload: dict[str, Any], request: Request
+) -> dict[str, Any]:
+    """Record where a paper lives. Body: ``{paper_key, kind, locator, label?}``.
+
+    ``kind`` is overleaf, local, onedrive or docx. For overleaf the locator is the
+    24-character Overleaf project id. 409 if that source is already recorded, or if
+    the project already holds a different paper (decision d4aee9d5).
+    """
+    db = await _db(request)
+    if await db_module.get_project(db, project_id) is None:
+        raise HTTPException(status_code=404, detail="project not found")
+    for field in ("paper_key", "kind", "locator", "label"):
+        value = payload.get(field)
+        if value is not None and not isinstance(value, str):
+            raise HTTPException(status_code=400, detail=f"{field} must be text")
+    try:
+        result = await db_module.add_paper_source(
+            db,
+            project_id,
+            payload.get("paper_key"),
+            payload.get("kind"),
+            payload.get("locator"),
+            payload.get("label"),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if result["status"] == "other_paper":
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": (
+                    f"This project already holds the paper {result['paper_key']}. "
+                    "A project holds one paper, so use a new project or subproject for another."
+                ),
+                "paper_key": result["paper_key"],
+            },
+        )
+    if result["status"] == "duplicate":
+        raise HTTPException(
+            status_code=409,
+            detail={"message": "this paper already has that source", "source": result["source"]},
+        )
+    return result["source"]
+
+
+@router.delete("/projects/{project_id}/paper-sources/{source_id}", status_code=204)
+async def delete_paper_source_endpoint(
+    project_id: str, source_id: str, request: Request
+) -> Response:
+    """Remove one recorded source. 404 if it is not this project's."""
+    ok = await db_module.delete_paper_source(await _db(request), project_id, source_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="paper source not found")
+    return Response(status_code=204)
+
+
 @router.patch("/projects/{project_id}/notes/{note_id}")
 async def update_project_note_endpoint(
     project_id: str, note_id: str, body: dict[str, Any], request: Request

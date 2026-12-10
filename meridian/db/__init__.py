@@ -1359,6 +1359,7 @@ async def init_db(db_path: str) -> aiosqlite.Connection:
     await _migrate_workspace_claim_verification_mode(db)
     await _migrate_handoff_tokens_consumed_at(db)
     await _migrate_board_snapshot_revisions(db)
+    await _migrate_paper_sources(db)
     await _migrate_wave_runs(db)
     await _migrate_handoff_tokens_body_hash(db)
     await _migrate_project_capabilities(db)
@@ -14698,6 +14699,16 @@ from .sprint_items import (  # noqa: F401
     _compute_integration_order,
 )
 
+
+# Decision 4efcb687 / d4aee9d5 — where each paper lives, one paper per project.
+from .paper_sources import (  # noqa: F401
+    PAPER_SOURCE_KINDS,
+    validate_paper_source,
+    list_paper_sources,
+    get_paper_source,
+    add_paper_source,
+    delete_paper_source,
+)
 
 # ef665ef8 — canonical expanded-board snapshots, revisions, and resume diffs.
 # Imported after sprint_items (needs get_sprint_items/get_sprint_item_pointers/

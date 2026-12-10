@@ -304,7 +304,9 @@ def _goal_skill_steps_section() -> str:
 
 
 def _agents_fallback_snippet() -> str:
-    text = (_REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    # The fallback snippet moved out of AGENTS.md into docs/agents/goal-skill-install.md
+    # (AGENTS.md links to it); read the snippet from its current home.
+    text = (_REPO_ROOT / "docs" / "agents" / "goal-skill-install.md").read_text(encoding="utf-8")
     anchor = text.index("If curl is unavailable")
     open_fence = text.index("```markdown", anchor)
     body_start = text.index("\n", open_fence) + 1

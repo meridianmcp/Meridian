@@ -115,6 +115,7 @@ from meridian_desktop.ui.tunnel_panel import TunnelPanel
 from meridian_desktop.ui.update_notice import UpdateNoticeBar
 from meridian_desktop.ui.writing_area import WRITING_SECTION, WritingArea
 from meridian_desktop.ui.latex_panel import LatexPanel
+from meridian_desktop.ui.papers_panel import PAPERS_SECTION, PapersPanel
 from meridian_desktop.ui.zotero_panel import ZoteroPanel
 from meridian_desktop.version import APP_VERSION
 
@@ -128,7 +129,7 @@ TAB_SPECS = (
     ("Search", 6),
     ("Tunnel", 8),
     ("Zotero", 8),
-    ("LaTeX", 8),
+    ("Papers", 8),
     ("Instructions", 9),
     ("Keys", 8),
     ("Settings", 2),
@@ -634,9 +635,17 @@ class MainWindow(QMainWindow):
                     ZoteroPanel(client=self._zotero, projects=_zotero_projects(self._store, self._sources), parent=self.tabs),
                     self.tabs,
                 )
-            elif name == "LaTeX":
-                # The LaTeX engine probe is a tab of its own. It makes no request until the tab is first shown.
-                page = _page_with_label(LATEX_SECTION, LatexPanel(self._store, parent=self.tabs), self.tabs)
+            elif name == "Papers":
+                # Papers: each project's paper and its sources, with the LaTeX engine probe below. Nothing is
+                # requested until the tab is first shown (the panel reads its project list on first show).
+                papers = PapersPanel(
+                    projects=_saved_projects(self._store, self._sources),
+                    base_url=_saved_local_url(self._store),
+                    engine=LatexPanel(self._store, parent=self.tabs),
+                    engine_heading=LATEX_SECTION,
+                    parent=self.tabs,
+                )
+                page = _page_with_label("", papers, self.tabs)
             elif name == "Instructions":
                 # The AI instruction files, read-only. Nothing is read on build. The first show and Refresh read them.
                 # The panel has its own heading, so the scroll area keeps its lower part reachable, as Tunnel does.
