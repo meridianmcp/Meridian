@@ -385,7 +385,7 @@ def test_settings_diagnostics_keeps_the_latex_label_and_places_the_panel_under_i
     qtbot.addWidget(window)
     names = [window.tabs.tabText(index) for index in range(window.tabs.count())]
     # LaTeX is a tab of its own now, so the label and its probe sit together on that tab, not under Settings.
-    page = window.tabs.widget(names.index("LaTeX"))
+    page = window.tabs.widget(names.index("Papers"))
 
     panel = page.findChild(LatexPanel, "latex-panel")
     labels = [label for label in page.findChildren(QLabel) if label.text() == LATEX_SECTION]

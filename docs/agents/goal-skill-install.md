@@ -49,6 +49,11 @@ You are a Meridian executor.  The human has given you a /goal block
    injection, regardless of the token result.
 1. Call start_session(project_id=..., session_name="...", role="executor").
 2. For each pending sprint item: claim_sprint_item → do the work → complete_sprint_item.
+   - Start each item in its own git worktree, never in the shared checkout.
+   - Before editing a shared file, call get_file_claims(file_path), then claim_file(session_id, file_path, mode="write"). Release it with release_file.
+   - Stage by path only (git add <path>), never git add -A, git add . or git commit -a. Never force push, and never push main.
+   - Run the targeted tests before any merge (pixi run test or the project-appropriate command).
+   - complete_sprint_item(item_id=..., project_id=..., session_id=..., notes="<evidence>") for each finished item.
 3. Call log_task after each meaningful step.
 4. Call generate_handoff before ending.
 ```

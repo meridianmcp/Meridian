@@ -61,7 +61,7 @@ from meridian_desktop.ui.settings_tab import (
     SettingsTab,
     mode_text,
 )
-EXPECTED_TABS = ("Home", "Projects", "Sessions", "GPUs", "Search", "Tunnel", "Zotero", "LaTeX", "Instructions", "Keys", "Settings")
+EXPECTED_TABS = ("Home", "Projects", "Sessions", "GPUs", "Search", "Tunnel", "Zotero", "Papers", "Instructions", "Keys", "Settings")
 STATUS = STATUS_MESSAGE
 
 FAKE_TOKEN = "sk_meridian_fake-projects-tab"
@@ -246,8 +246,8 @@ def test_settings_page_holds_diagnostics_and_no_zotero_latex_or_keys(qtbot, sett
     assert body.findChild(LogsPage, "logs-page") is not None
     # Zotero and LaTeX each have their own tab, holding their panel.
     assert _page(window, "Zotero").findChild(ZoteroPanel, "zotero-panel") is not None
-    assert _page(window, "LaTeX").findChild(LatexPanel) is not None
-    assert LATEX_SECTION in _label_texts(_page(window, "LaTeX"))
+    assert _page(window, "Papers").findChild(LatexPanel) is not None
+    assert LATEX_SECTION in _label_texts(_page(window, "Papers"))
 
 
 def test_settings_page_is_scrollable(qtbot, settings_path):
