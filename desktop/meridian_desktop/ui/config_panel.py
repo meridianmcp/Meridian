@@ -43,6 +43,15 @@ def _table(name: str, columns: tuple[str, ...]) -> QTableWidget:
     return table
 
 
+def _fit_rows(table: QTableWidget) -> None:
+    """Make the table as tall as all its rows. Without this a table is squeezed to a few rows, and the page cannot scroll to the rest."""
+    table.resizeRowsToContents()
+    rows = sum(table.rowHeight(index) for index in range(table.rowCount()))
+    header = table.horizontalHeader().sizeHint().height()
+    scrollbar = table.horizontalScrollBar().sizeHint().height()
+    table.setMinimumHeight(header + rows + 2 * table.frameWidth() + scrollbar + 4)
+
+
 class ConfigPanel(QWidget):
     """Hooks from the settings files, and the setting names with their defaults. Read on show, and by Refresh."""
 
@@ -84,6 +93,7 @@ class ConfigPanel(QWidget):
             self._setting_table.setItem(index, 0, QTableWidgetItem(row.name))
             self._setting_table.setItem(index, 1, QTableWidgetItem(row.default))
             self._setting_table.setItem(index, 2, QTableWidgetItem(row.used_in))
+        _fit_rows(self._setting_table)
 
     def refresh(self) -> None:
         rows, message = self._hooks()
@@ -95,6 +105,7 @@ class ConfigPanel(QWidget):
             cells = (hook.source, hook.event, hook.matcher, hook.kind, hook.command)
             for column, text in enumerate(cells):
                 self._hook_table.setItem(index, column, QTableWidgetItem(text))
+        _fit_rows(self._hook_table)
 
     def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)

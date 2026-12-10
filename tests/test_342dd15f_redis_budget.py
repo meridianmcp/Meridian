@@ -246,7 +246,8 @@ def test_publish_succeeds_and_increments_counter_when_under_budget(monkeypatch):
             assert ok is True
             assert len(fake.published) == 1
 
-            # Counter must have been incremented.
+            # The command is buffered in process; the row is written on flush.
+            assert await redis_bridge.flush_pending_redis_command_counts(db) == 1
             async with db.execute(
                 "SELECT redis_commands_used FROM tenants WHERE id = ?", ("t-under",)
             ) as cur:

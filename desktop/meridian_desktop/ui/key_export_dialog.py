@@ -32,6 +32,7 @@ from meridian_desktop.api_keys import ApiKeys
 from meridian_desktop.key_export import (
     DEFAULT_FILE_NAMES,
     KIND_ENCRYPTED,
+    KIND_DOTENV,
     KIND_PLAINTEXT,
     PLAINTEXT_CONFIRMATION,
     ExportError,
@@ -51,6 +52,10 @@ INTRO_TEXT = (
 )
 ENCRYPTED_CHOICE_TEXT = "Encrypted vault file (recommended). Opened with a passphrase you choose now. Import it with Import keys from a vault file."
 PLAINTEXT_CHOICE_TEXT = "Plaintext JSON file. Every key is readable in the file. Use it only when an encrypted file cannot be used."
+DOTENV_CHOICE_TEXT = (
+    "Plain .env file, one NAME='value' line per key. Every key is readable in the file, and any tool that reads .env "
+    "files can read it. Use it only when an encrypted file cannot be used."
+)
 PASSPHRASE_PLACEHOLDER = f"Passphrase, at least {MIN_PASSWORD_LENGTH} characters"
 PASSPHRASE_AGAIN_PLACEHOLDER = "Type the passphrase again"
 PASSPHRASE_NOTE_TEXT = (
@@ -191,6 +196,8 @@ class KeyExportDialog(QDialog):
         self._confirm = confirm if confirm is not None else ask_yes_no
         self._count = count_saved(keys)
         self._plaintext_dialog: PlaintextConfirmDialog | None = None
+        # The plaintext-style format the typed confirmation is for: a JSON file or a .env file.
+        self._plaintext_kind = KIND_PLAINTEXT
         self._build()
         self._refresh_state()
 
@@ -205,8 +212,11 @@ class KeyExportDialog(QDialog):
         self._encrypted.setChecked(True)
         self._plaintext = QRadioButton(PLAINTEXT_CHOICE_TEXT, self)
         self._plaintext.setObjectName("keys-export-format-plaintext")
+        self._dotenv = QRadioButton(DOTENV_CHOICE_TEXT, self)
+        self._dotenv.setObjectName("keys-export-format-dotenv")
         column.addWidget(self._encrypted)
         column.addWidget(self._plaintext)
+        column.addWidget(self._dotenv)
 
         self._passphrase = QLineEdit(self)
         self._passphrase.setObjectName("keys-export-passphrase")
@@ -274,13 +284,14 @@ class KeyExportDialog(QDialog):
 
     @Slot()
     def _on_go(self) -> None:
-        if self._plaintext.isChecked():
+        if not self._encrypted.isChecked():
             self._open_plaintext_confirm()
             return
         self._export(KIND_ENCRYPTED, passphrase=self._passphrase.text(), confirmation="")
 
     def _open_plaintext_confirm(self) -> None:
         """Open the plaintext confirmation. It is opened with open(), never with exec(), like the other dialogs here."""
+        self._plaintext_kind = KIND_DOTENV if self._dotenv.isChecked() else KIND_PLAINTEXT
         previous = self._plaintext_dialog
         if previous is not None:
             previous.deleteLater()
@@ -291,7 +302,7 @@ class KeyExportDialog(QDialog):
 
     @Slot(str)
     def _on_plaintext_confirmed(self, typed: str) -> None:
-        self._export(KIND_PLAINTEXT, passphrase="", confirmation=typed)
+        self._export(self._plaintext_kind, passphrase="", confirmation=typed)
 
     def _export(self, kind: str, *, passphrase: str, confirmation: str) -> None:
         """Ask for a path, then write. A file that exists is replaced only when the owner says Yes to the question."""
@@ -319,7 +330,7 @@ class KeyExportDialog(QDialog):
         self._show_done(result)
 
     def _show_done(self, result: ExportResult) -> None:
-        template = DONE_PLAINTEXT_TEXT if result.kind == KIND_PLAINTEXT else DONE_ENCRYPTED_TEXT
+        template = DONE_PLAINTEXT_TEXT if result.kind in (KIND_PLAINTEXT, KIND_DOTENV) else DONE_ENCRYPTED_TEXT
         self._status.setText(template.format(count=result.count, path=str(result.path)))
         self._clear_passphrase()
         self.exported.emit(result.count)

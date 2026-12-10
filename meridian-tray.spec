@@ -49,6 +49,10 @@ block_cipher = None
 
 _IS_MACOS = sys.platform == "darwin"
 
+# The Zotero bridge is deliberately NOT bundled here. The tray installs the pinned, signed public release
+# instead (meridian/zotero_plugin_install.py, PUBLIC_BRIDGE_*), so this binary carries no bridge source.
+
+
 a = Analysis(
     ['meridian/tray_main.py'],
     pathex=[str(Path('.').resolve())],

@@ -25,6 +25,28 @@ Or add to your MCP client config:
 }
 ```
 
+### Running it on a Raspberry Pi over SSH
+
+Two launchers run the same steps. `scripts/setup_pi_search.ps1` is for Windows PowerShell. `scripts/setup_pi_search.sh` is for Linux, macOS and WSL (Ubuntu). Both share the Pi-side steps in `scripts/pi_setup/`. Each one sets up the search server on a Pi and registers it in Claude Code on this machine. They need an ssh alias for the Pi that logs in with a key (for example `meridian-pi` in `~/.ssh/config`). Each step re-checks itself, so it is safe to run again.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup_pi_search.ps1 -DryRun
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup_pi_search.ps1
+```
+
+```bash
+bash scripts/setup_pi_search.sh --dry-run
+bash scripts/setup_pi_search.sh
+```
+
+PowerShell switches: `-HostAlias` (default `meridian-pi`), `-NamePrefix` (default `pi`), `-SkipCodeIndex` (the codebase-memory index takes several minutes), `-SkipPcRegistration`, `-SyncOnly` (refresh the copies after a change). The bash launcher takes the same options as `--host-alias`, `--name-prefix`, `--skip-code-index`, `--skip-pc-registration` and `--sync-only`.
+
+On WSL, the Linux `ssh` often has no entry or key for the Pi. The bash launcher then uses the Windows OpenSSH client (`/mnt/c/Windows/System32/OpenSSH/ssh.exe`), which reads the Windows `~/.ssh`. Entries registered from WSL launch that client by its Windows path. Set `SSH_BIN` to choose another client.
+
+The scripts are tested on a Pi that already has everything in place, and the WSL launcher is tested through the Windows client. A fresh Pi has not been run through either launcher end to end.
+
+Requirements: no root or sudo, anywhere. The bash launcher needs only ssh, tar, sed, grep, tr and mktemp on the machine you run it from. The claude CLI is needed only for the Claude Code entries; `--skip-pc-registration` leaves them out. On the Pi, the steps use the pixi Python rather than the system Python, and stage their scripts under `~/.cache/meridian-setup`. The Pi needs outbound internet for pixi (pixi.sh), conda-forge, PyPI, and GitHub (the codebase-memory release). A cluster without outbound access needs those mirrored first.
+
 ## Tools
 
 ### Search & indexing
@@ -32,6 +54,10 @@ Or add to your MCP client config:
 | Tool | Description |
 |------|-------------|
 | `search_outputs` | BM25 full-text search over CSV/JSON/text/PDF files (body content) and NPZ archives (array names, shape tokens such as `100x3`, dtypes; headers only, stdlib, never unpickled), plus filename-only search over everything else (NPY etc.), with a literal-filename-match boost and an optional `subtree` scope. `content_extractors` in the response reports `pypdf_missing` when PDFs fall back to filename-only |
+| `list_registered_roots` | List the pre-registered outputs roots (named directories from the JSON file named by `MERIDIAN_OUTPUTS_ROOTS`), with whether each directory exists on this host. Empty when no registry file is set |
+| `search_registered` | The pre-registered mode of `search_outputs`: takes a root `name` instead of a directory, so the directory comes from the registry. Same response, plus `root`. An unknown or missing root returns `error` with empty `hits` and never searches |
+| `search_code_registered` | BM25 search over the source code in a pre-registered root (takes a root `name`). Ranks source files such as `.py`, `.ts` and `.md` by keyword and returns up to three matching lines per file. Skips VCS data, caches, virtual environments and secret-shaped files. The index is stored in the root as `.meridian-code-index` and rebuilt only when files change. An unknown root returns `error` with empty `hits` |
+| `inspect_log_registered` | Detects the format of a log or other text file under a registered root (`path` is relative and must stay inside the root) and reports how much of it parses: timestamp (normalised to ISO 8601), level, logger, thread, message, `key=value` fields and continuation lines. Keeps the raw lines. Files with no timestamps are read as one record per line. Returns `detection`, whole-file `coverage` and a sample. Rules in `meridian_outputs/log_format.py` |
 | `register_output_paths` | Directly register a known list of output paths so they're searchable immediately, without waiting for the ambient walk |
 | `get_convergence_state` | Read-only snapshot of how far the index walk has progressed (never triggers indexing) |
 | `search_logs` | Disposable regex search over a log directory tree (ripgrep tier 0, pure-Python fallback, timestamp/JSON sniffing tier 1) |

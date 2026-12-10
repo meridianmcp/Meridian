@@ -101,6 +101,9 @@ NAMESPACE_EFFECTIVE_PROFILE = "effective_profile"    # resolve_effective_profile
 NAMESPACE_CAPABILITY_MANIFEST = "capability_manifest"  # capability manifest projections
 NAMESPACE_TOOL_MANIFEST = "tool_manifest"            # tool/priority-map manifest projections
 NAMESPACE_HANDOFF_PROJECTION = "handoff_projection"  # handoff/config projections
+# Tenant-wide workspace settings: read on most tool calls, written rarely.
+# Writers call invalidate() so the cached copy is dropped at once.
+NAMESPACE_WORKSPACE_SETTINGS = "workspace_settings"
 
 ALLOWED_NAMESPACES = frozenset({
     NAMESPACE_PROFILE_SNAPSHOT,
@@ -108,6 +111,7 @@ ALLOWED_NAMESPACES = frozenset({
     NAMESPACE_CAPABILITY_MANIFEST,
     NAMESPACE_TOOL_MANIFEST,
     NAMESPACE_HANDOFF_PROJECTION,
+    NAMESPACE_WORKSPACE_SETTINGS,
 })
 
 # Purely for a clearer error message on the mistake this cache exists to

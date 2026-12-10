@@ -17,7 +17,11 @@ from _fakes import FakeUserRegistry, MemoryKeyring
 from meridian_desktop import key_vault
 from meridian_desktop.api_keys import KEY_SERVICE, ApiKeys, account_for
 from meridian_desktop.key_export import (
+    ENV_CLASH_TEXT,
+    ENV_NAME_TEXT,
+    ENV_VALUE_TEXT,
     GIT_TEXT,
+    KIND_DOTENV,
     KIND_ENCRYPTED,
     KIND_PLAINTEXT,
     NONE_TEXT,
@@ -27,6 +31,8 @@ from meridian_desktop.key_export import (
     ExportError,
     TargetExistsError,
     count_saved,
+    dotenv_text,
+    env_name,
     export_keys,
     inside_git_repository,
 )
@@ -362,6 +368,97 @@ def test_a_plaintext_file_is_written_only_after_the_typed_word(qtbot, folder, ba
     assert target.is_file()
     names = sorted(item["name"] for item in json.loads(target.read_text(encoding="utf-8"))["keys"])
     assert names == ["Acme Lab", "Anthropic", "OpenAI"]
+    assert _status(dialog).startswith("Wrote 3 keys in plain text to ")
+
+
+# ----------------------------------------------------------------- the .env export
+
+
+def test_env_names_are_upper_case_variable_names():
+    assert env_name("runpod-s3/aws_access_key_id") == "RUNPOD_S3_AWS_ACCESS_KEY_ID"
+    assert env_name("Acme Lab") == "ACME_LAB"
+    assert env_name("2fa token") == "_2FA_TOKEN"
+
+
+def test_a_name_with_no_letters_or_digits_cannot_become_a_variable_name():
+    with pytest.raises(ExportError) as refused:
+        env_name("--- ")
+    assert str(refused.value) == ENV_NAME_TEXT
+
+
+def test_the_dotenv_text_has_one_literal_line_per_key_in_name_order():
+    text = dotenv_text({"OpenAI": OPENAI_VALUE, "Acme Lab": ACME_VALUE})
+    lines = text.splitlines()
+    assert lines[0].startswith("# Meridian keys export.")
+    assert lines[1:] == [f"ACME_LAB='{ACME_VALUE}'", f"OPENAI='{OPENAI_VALUE}'"]
+
+
+def test_two_names_that_become_one_variable_are_refused():
+    with pytest.raises(ExportError) as refused:
+        dotenv_text({"Acme Lab": "one", "acme-lab": "two"})
+    assert str(refused.value) == ENV_CLASH_TEXT
+
+
+def test_a_value_with_a_single_quote_or_a_line_break_is_refused():
+    for value in ("it's", "line\nbreak"):
+        with pytest.raises(ExportError) as refused:
+            dotenv_text({"Acme Lab": value})
+        assert str(refused.value) == ENV_VALUE_TEXT
+
+
+def test_a_dotenv_export_is_refused_without_the_typed_confirmation(folder, backend, registry):
+    keys = _saved_keys(folder, backend, registry)
+    target = _out_folder(folder) / "keys.env"
+    with pytest.raises(ExportError) as refused:
+        export_keys(keys, target, KIND_DOTENV)
+    assert str(refused.value) == NOT_CONFIRMED_TEXT
+    assert not target.exists()
+
+
+def test_a_dotenv_export_writes_the_saved_keys_once_confirmed(folder, backend, registry):
+    keys = _saved_keys(folder, backend, registry)
+    target = _out_folder(folder) / "keys.env"
+    result = export_keys(keys, target, KIND_DOTENV, confirmation=PLAINTEXT_CONFIRMATION)
+    assert result.count == 3
+    assert result.kind == KIND_DOTENV
+    text = target.read_text(encoding="utf-8")
+    assert f"ACME_LAB='{ACME_VALUE}'" in text
+    assert f"OPENAI='{OPENAI_VALUE}'" in text
+    assert f"ANTHROPIC='{ANTHROPIC_VALUE}'" in text
+    assert not list(target.parent.glob("*.export-tmp"))
+
+
+def test_an_existing_dotenv_file_is_not_replaced_without_confirmation(folder, backend, registry):
+    keys = _saved_keys(folder, backend, registry)
+    target = _out_folder(folder) / "keys.env"
+    target.write_bytes(OLDER_FILE)
+    with pytest.raises(TargetExistsError):
+        export_keys(keys, target, KIND_DOTENV, confirmation=PLAINTEXT_CONFIRMATION)
+    assert target.read_bytes() == OLDER_FILE
+
+
+def test_the_dialog_writes_a_dotenv_file_after_the_typed_word(qtbot, folder, backend, registry):
+    keys = _saved_keys(folder, backend, registry)
+    target = _out_folder(folder) / "keys.env"
+    section = _section(qtbot, keys, lambda parent, default_name: str(target))
+    dialog = _open_export(section)
+
+    dialog.findChild(QRadioButton, "keys-export-format-dotenv").setChecked(True)
+    assert dialog.findChild(QLineEdit, "keys-export-passphrase").isHidden(), "no passphrase is asked for a .env file"
+    dialog.findChild(QPushButton, "keys-export-go").click()
+
+    confirm = dialog.findChild(PlaintextConfirmDialog, "keys-export-plaintext-dialog")
+    assert confirm is not None
+    write = confirm.findChild(QPushButton, "keys-export-plaintext-write")
+    typed = confirm.findChild(QLineEdit, "keys-export-plaintext-confirm")
+    assert write.isEnabled() is False
+    assert not target.exists()
+
+    typed.setText("PLAINTEXT")
+    write.click()
+
+    assert target.is_file()
+    assert f"ACME_LAB='{ACME_VALUE}'" in target.read_text(encoding="utf-8")
     assert _status(dialog).startswith("Wrote 3 keys in plain text to ")
 
 

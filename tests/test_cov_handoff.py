@@ -393,9 +393,9 @@ def test_build_quick_start_goal_xml_structure_preserves_constraints():
         "executor_directive", "first_step", "sprint_items", "completion_criteria",
         "not_done_until", "stop_conditions", "sprint_type", "exclusions",
     }
-    # <executor_directive> — executor, act immediately, don't ask.
+    # <executor_directive> — executor; confirm first unless no_confirmation is set.
     assert "You are an executor" in tags["executor_directive"]
-    assert "without asking for direction" in tags["executor_directive"]
+    assert "Confirm with the human before claiming" in tags["executor_directive"]
     # <first_step> — live board query before trusting the snapshot.
     assert 'get_sprint_items(status="pending")' in tags["first_step"]
     # <sprint_items> — the executable ids, MANUAL item excluded.
@@ -598,7 +598,7 @@ def test_execution_policy_from_settings():
     assert default["execution_mode"] == "immediate"
     assert default["required_first_action"] == "claim_sprint_item"
     assert default["max_planning_turns"] == 1
-    assert default["no_confirmation"] is True
+    assert default["no_confirmation"] is False
     assert default["permitted_parallel_wave"] is True
     assert default["claim_before_edit"] is True
 
@@ -843,7 +843,12 @@ async def test_handoff_modes_render_same_effective_test_cmd_parallelism_branch_v
         {"test_cmd": "pixi run test -n auto", "branch": "dev", "test_min": 42},
     )
     s = await db_module.register_session(db, p["id"], "sess-parity")
-    await db_module.add_sprint_item(db, p["id"], "v1", "FEAT: parity check", force=True)
+    # prospect_bypass: this test checks handoff rendering, not prospecting. Title words
+    # are matched against repo file names, so "check" matched meridian/prose/check.py
+    # after the tunnel-branch merge, which excluded the item as unprospected.
+    await db_module.add_sprint_item(
+        db, p["id"], "v1", "FEAT: parity check", force=True, prospect_bypass=True,
+    )
 
     expected_snippets = [
         'test_cmd="pixi run test -n auto"',
@@ -890,7 +895,7 @@ def test_build_quick_start_goal_execution_policy_default_immediate():
         assert "</executor_directive>\n<execution_policy " in goal
         assert 'execution_mode="immediate"' in goal
         assert 'required_first_action="claim_sprint_item"' in goal
-        assert 'no_confirmation="true"' in goal
+        assert 'no_confirmation="false"' in goal
         assert 'claim_before_edit="true"' in goal
         tags, _ = _parse_goal_xml(goal)
         assert "execution_policy" in tags

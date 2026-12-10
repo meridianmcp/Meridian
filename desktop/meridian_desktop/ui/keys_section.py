@@ -42,7 +42,7 @@ from itertools import count
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt, QTimer, Slot
+from PySide6.QtCore import QFileSystemWatcher, Qt, QTimer, Slot
 from PySide6.QtGui import QClipboard, QGuiApplication
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -69,6 +69,7 @@ from meridian_desktop.api_keys import (
     account_for,
     slug,
 )
+from meridian_desktop.key_file_sync import plan_file_load
 from meridian_desktop.key_services import (
     NO_CHECK_TEXT,
     SERVICES,
@@ -87,6 +88,7 @@ from meridian_desktop.keys_file import (
     is_classified,
     log_listing,
     read_names,
+    read_value,
     skipped_summary,
     split_by_classification,
 )
@@ -198,6 +200,20 @@ FILE_INTRO_TEXT = (
     "for that one request."
 )
 CHOOSE_FILE_TEXT = "Choose file"
+LIST_SHOW_TEXT = "▸ Show saved keys"
+LIST_HIDE_TEXT = "▾ Hide saved keys"
+AUTO_CHANGE_TEXT = "Update a stored key when the file's value changes, without asking"
+REPLACE_TITLE = "Replace stored keys?"
+REPLACE_TEXT = (
+    "These keys already have a stored value, and the file has a different one. Only the names are listed:\n\n"
+    "{names}\n\nReplace the stored values with the file's values?"
+)
+LOAD_DONE_TEXT = (
+    "Saved {saved} key(s). Updated {updated} changed key(s). Left {left} changed key(s) as they were. "
+    "{same} already up to date. {skipped} with no value in the file."
+)
+LOAD_FAILED_TEXT = "A key could not be saved. Some keys may not be stored. Check the list."
+KEYCHAIN_UNREADABLE_TEXT = "The keychain could not be read, so no stored key was checked. The file path was saved."
 STOP_FILE_TEXT = "Stop using this file"
 NO_FILE_TEXT = "No keys file is chosen."
 FILE_PATH_TEXT = "Keys file: {name}"
@@ -211,7 +227,7 @@ FILE_CHOOSER_FILTER = (
     "JSON files (*.json);;"
     "Env and secrets files (*.env .env.* *.secrets *.secret secrets.*)"
 )
-FROM_FILE_NOTE = "From file"
+FROM_FILE_NOTE = "Value in the file"
 REMOVED_FROM_FILE_TEXT = "Removed {name} from the list for this session. The keys file is unchanged."
 # The two groups of From file names, set automatically. A name is critical when it is a known service (key_services)
 # or a built-in name (api_keys), and non-critical otherwise. No mark is saved for these names, so the rule decides.
@@ -342,6 +358,11 @@ def _ask_user_env(parent: QWidget, title: str, text: str) -> bool:
     return ask_yes_no(parent, title, text)
 
 
+def _ask_replace(parent: QWidget, names: tuple[str, ...]) -> bool:
+    """The Yes or No before stored values are replaced by the file's values. It lists names only, never a value. No is the default."""
+    return ask_yes_no(parent, REPLACE_TITLE, REPLACE_TEXT.format(names="\n".join(names)))
+
+
 @dataclass
 class _Mark:
     """The Critical badge, the Mark critical box and the user-variable button of one name. RunPod has one too."""
@@ -461,6 +482,7 @@ class KeysSection(QWidget):
         choose_plain: FileChooser | None = None,
         confirm_plain: Confirm | None = None,
         confirm_plain_env: Confirm | None = None,
+        confirm_replace: Callable[[QWidget, tuple[str, ...]], bool] | None = None,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("keys-section")
@@ -488,6 +510,8 @@ class KeysSection(QWidget):
         self._choose_plain = choose_plain if choose_plain is not None else _ask_plain_file
         self._confirm_plain = confirm_plain if confirm_plain is not None else ask_plain_import
         self._confirm_plain_env = confirm_plain_env
+        # The Yes or No before stored values are replaced by a file's values. None means the real question.
+        self._confirm_replace = confirm_replace if confirm_replace is not None else _ask_replace
         self._plain_dialog: KeyPlainImportDialog | None = None
         # The names a From file card was removed for, by slug. This session keeps them, and the file is never changed.
         self._hidden_file_slugs: set[str] = set()
@@ -560,28 +584,6 @@ class KeysSection(QWidget):
         column.setSpacing(8)
         column.addWidget(_label(self, "keys-intro", INTRO_TEXT))
 
-        self._search = QLineEdit(self)
-        self._search.setObjectName("keys-search")
-        self._search.setPlaceholderText(SEARCH_PLACEHOLDER)
-        self._search.setAccessibleName(SEARCH_PLACEHOLDER)
-        self._search.setClearButtonEnabled(True)
-        self._search.textChanged.connect(self._on_search_changed)
-        column.addWidget(self._search)
-        self._search_empty = _label(self, "keys-search-empty", SEARCH_EMPTY_TEXT)
-        self._search_empty.setVisible(False)
-        column.addWidget(self._search_empty)
-        # The Critical vault block sits above the list, so the critical keys and their vault are seen first.
-        # The critical names as the last loaded list showed them. The vault block reads this, never the keychain.
-        self._critical_cache: list[str] = []
-        self._vault_box = KeyVaultBox(self._vault_path(), self._critical_names, self._read_keychain, self)
-        column.addWidget(self._vault_box)
-
-        # Every card sits in this one list, the RunPod card's included, so the critical names come first whichever they are.
-        self._entry_layout = QVBoxLayout()
-        self._entry_layout.setSpacing(8)
-        column.addLayout(self._entry_layout)
-        if self._runpod_card is not None:
-            self._build_runpod_frame()
         # The two group headings of the From file cards. They join the list only while their group has a card, so the list
         # holds the keychain cards and RunPod alone otherwise.
         self._classified_heading = _bold(_label(self, "keys-file-classified-heading", CLASSIFIED_HEADING_TEXT))
@@ -645,6 +647,40 @@ class KeysSection(QWidget):
 
         self._add_button.clicked.connect(self._on_add_clicked)
         self._new_value.returnPressed.connect(self._on_add_clicked)
+        # The keys list: its search, the critical vault and every key card. It is collapsed on start, and the button shows it.
+        self._list_toggle = QPushButton(LIST_SHOW_TEXT, self)
+        self._list_toggle.setObjectName("keys-list-toggle")
+        self._list_toggle.setCheckable(True)
+        self._list_toggle.toggled.connect(self._on_list_toggled)
+        column.addWidget(self._list_toggle)
+        self._list_panel = QWidget(self)
+        self._list_panel.setObjectName("keys-list-panel")
+        panel = QVBoxLayout(self._list_panel)
+        panel.setContentsMargins(0, 0, 0, 0)
+        panel.setSpacing(8)
+        self._search = QLineEdit(self)
+        self._search.setObjectName("keys-search")
+        self._search.setPlaceholderText(SEARCH_PLACEHOLDER)
+        self._search.setAccessibleName(SEARCH_PLACEHOLDER)
+        self._search.setClearButtonEnabled(True)
+        self._search.textChanged.connect(self._on_search_changed)
+        panel.addWidget(self._search)
+        self._search_empty = _label(self, "keys-search-empty", SEARCH_EMPTY_TEXT)
+        self._search_empty.setVisible(False)
+        panel.addWidget(self._search_empty)
+        # The Critical vault block sits above the list, so the critical keys and their vault are seen first.
+        # The critical names as the last loaded list showed them. The vault block reads this, never the keychain.
+        self._critical_cache: list[str] = []
+        self._vault_box = KeyVaultBox(self._vault_path(), self._critical_names, self._read_keychain, self)
+        panel.addWidget(self._vault_box)
+        # Every card sits in this one list, the RunPod card's included, so the critical names come first whichever they are.
+        self._entry_layout = QVBoxLayout()
+        self._entry_layout.setSpacing(8)
+        panel.addLayout(self._entry_layout)
+        if self._runpod_card is not None:
+            self._build_runpod_frame()
+        column.addWidget(self._list_panel)
+        self._list_panel.setVisible(False)
 
     def _build_runpod_frame(self) -> None:
         # The RunPod card is framed like the other cards, so every name in the block looks the same.
@@ -698,8 +734,19 @@ class KeysSection(QWidget):
         self._file_status = _label(self, "keys-file-status")
         column.addWidget(self._file_status)
         self._set_file_status("")
+        # Off by default: a changed stored value is asked about. On: it is replaced without asking. New names always store.
+        self._auto_change = QCheckBox(AUTO_CHANGE_TEXT, self)
+        self._auto_change.setObjectName("keys-file-auto-change")
+        self._auto_change.setChecked(self._settings.load().settings.keys_auto_change)
+        self._auto_change.toggled.connect(self._on_auto_change)
+        column.addWidget(self._auto_change)
         self._choose_button.clicked.connect(self._on_choose_file)
         self._stop_button.clicked.connect(self._on_stop_file)
+        # The chosen file is watched, so a change to it is loaded again by itself. Set up once, here.
+        self._file_watcher = QFileSystemWatcher(self)
+        self._file_watcher.fileChanged.connect(self._on_keys_file_changed)
+        # The saved file is loaded once the window is up, the same way Choose file loads it.
+        QTimer.singleShot(0, self._sync_saved_file)
 
     def _check_row(
         self,
@@ -979,6 +1026,7 @@ class KeysSection(QWidget):
             return
         self._file_path.setText(FILE_PATH_TEXT.format(name=Path(path).name))
         self._file_path.setToolTip(path)
+        self._watch_keys_file(path)
         listing = read_names(path)
         self._log_listing(path, listing)
         if listing.problem is not None:
@@ -1447,7 +1495,11 @@ class KeysSection(QWidget):
 
     @Slot()
     def _on_choose_file(self) -> None:
-        """Choose a keys file. A file that is refused is not chosen, and the path already saved stays as it was."""
+        """Choose a keys file. A file that is refused is not chosen, and the path already saved stays as it was.
+
+        Each name is then stored, asked about, or left alone, as key_file_sync.plan_file_load says. A new name is stored
+        straight away. A changed stored value is replaced without asking only when the keys auto-change switch is on.
+        """
         chosen = self._choose_file(self)
         if not chosen:
             return  # the owner cancelled the dialog, so nothing changed
@@ -1461,8 +1513,108 @@ class KeysSection(QWidget):
         except OSError:
             self._set_file_status(NOT_WRITTEN_TEXT)
             return
+        try:
+            summary = self._sync_keys_file(chosen, listing.names)
+        except SecretStoreError:
+            summary = KEYCHAIN_UNREADABLE_TEXT
         self._hidden_file_slugs.clear()
         self.refresh()
+        note = skipped_summary(listing)
+        self._set_file_status(summary if note is None else f"{summary}\n{note}")
+
+    def _mark_known_critical(self, names: list[str]) -> None:
+        """Mark each known-service name critical, as the plain import does, so its keychain card keeps the badge.
+
+        A mark that cannot be saved is skipped. The value itself is already stored, so nothing is lost.
+        """
+        for name in names:
+            if not is_classified(name):
+                continue
+            try:
+                self._keys.set_critical(name, True)
+            except (KeyNameError, SecretStoreError, OSError, ValueError):
+                continue
+
+    def _sync_keys_file(self, path: str, names: tuple[str, ...]) -> str:
+        """Store the file's values as the plan says, and return the status line. A value is read and dropped here, never shown."""
+        file_values: dict[str, str | None] = {}
+        for name in names:
+            file_values[name] = read_value(path, name)
+        # The keychain is read by account, not through the list, so a stored value counts even when its name is not listed.
+        # Otherwise a stored value could be overwritten without the owner being asked.
+        stored: dict[str, str | None] = {}
+        for name in names:
+            stored[name] = self._store.get_secret(KEY_SERVICE, account_for(name)) or None
+        auto = self._settings.load().settings.keys_auto_change
+        plan = plan_file_load(file_values, stored, auto_change=auto)
+        saved_names: list[str] = []
+        try:
+            for name in plan.save_now:
+                self._keys.save(name, file_values[name] or "")
+                saved_names.append(name)
+            updated = 0
+            if plan.ask_changed and self._confirm_replace(self, plan.ask_changed):
+                for name in plan.ask_changed:
+                    self._keys.save(name, file_values[name] or "")
+                    saved_names.append(name)
+                updated = len(plan.ask_changed)
+        except (KeyNameError, ValueError, OSError):
+            self._mark_known_critical(saved_names)
+            return LOAD_FAILED_TEXT
+        self._mark_known_critical(saved_names)
+        return LOAD_DONE_TEXT.format(
+            saved=len(plan.save_now),
+            updated=updated,
+            left=len(plan.ask_changed) - updated,
+            same=len(plan.unchanged),
+            skipped=len(plan.skipped),
+        )
+
+    @Slot(bool)
+    def _on_list_toggled(self, checked: bool) -> None:
+        """Show or hide the saved keys list. Hidden on start; the button is the only control, and its label says what it does."""
+        self._list_panel.setVisible(bool(checked))
+        self._list_toggle.setText(LIST_HIDE_TEXT if checked else LIST_SHOW_TEXT)
+
+    @Slot(bool)
+    def _on_auto_change(self, checked: bool) -> None:
+        """Save the keys auto-change switch. Off is the default, and the switch changes no stored key by itself."""
+        self._settings.set_keys_auto_change(bool(checked))
+
+    def _watch_keys_file(self, path: str) -> None:
+        """Watch the saved keys file, and only that one. An editor that saves by replacing the file is watched again."""
+        for watched in self._file_watcher.files():
+            if watched != path:
+                self._file_watcher.removePath(watched)
+        if path and path not in self._file_watcher.files():
+            self._file_watcher.addPath(path)
+
+    @Slot(str)
+    def _on_keys_file_changed(self, path: str) -> None:
+        """The saved keys file changed on disk: load it again, the same way Choose file does."""
+        self._watch_keys_file(path)
+        self._sync_saved_file()
+
+    def _sync_saved_file(self) -> None:
+        """Load the saved keys file again: store new names, and ask about or replace changed values, as Choose file does.
+
+        It picks no file and saves no path. A file that is missing or refused changes nothing that is stored.
+        """
+        path = self._keys_file_path()
+        if not path:
+            return
+        listing = read_names(path)
+        self._log_listing(path, listing)
+        if listing.problem is not None:
+            self._set_file_status(listing.problem)
+            return
+        try:
+            summary = self._sync_keys_file(path, listing.names)
+        except SecretStoreError:
+            summary = KEYCHAIN_UNREADABLE_TEXT
+        self.refresh()
+        note = skipped_summary(listing)
+        self._set_file_status(summary if note is None else f"{summary}\n{note}")
 
     @Slot()
     def _on_stop_file(self) -> None:
