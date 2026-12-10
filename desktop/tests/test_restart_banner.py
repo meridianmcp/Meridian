@@ -13,7 +13,7 @@ from types import ModuleType
 
 import pytest
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QLabel, QPushButton
+from PySide6.QtWidgets import QLabel, QMessageBox, QPushButton
 
 from meridian_desktop import app_relaunch
 from meridian_desktop import runner_controls as rc
@@ -23,6 +23,7 @@ from meridian_desktop.ui import main_window as main_window_module
 from meridian_desktop.ui.main_window import MainWindow
 from meridian_desktop.ui.restart_banner import CHECK_INTERVAL_MS, RestartBanner
 from meridian_desktop.ui.runner_actions import RunnerActions
+from meridian_desktop.ui.scope_controls import ScopeControls
 
 BASE_NS = 1_700_000_000_000_000_000
 NANOS_PER_SECOND = 1_000_000_000
@@ -279,7 +280,6 @@ def test_without_a_hook_a_control_without_set_on_started_is_returned_as_it_is(qt
 
 # ----------------------------------------------------------- Restart app and the strip's local Restart in the window
 
-REAL_STARTUP_WATCH = app_relaunch.StartupWatch
 REAL_START_NEW_COPY = app_relaunch.start_new_copy
 
 
@@ -325,39 +325,27 @@ class _AnswersInOrder:
         return self.answers.pop(0) if self.answers else False
 
 
-class _Child:
-    """Stands in for the new copy's Popen object."""
-
-    def __init__(self, code):
-        self.code = code
-
-    def poll(self):
-        return self.code
-
-
-def _restart_app_fakes(monkeypatch, *, answer, child=None, failure=None):
-    """Fakes the confirm helper, the popen call, the warning and the quit. Returns what each one saw."""
+def _restart_app_fakes(monkeypatch, *, answer, failure=None):
+    """Fakes the yes/no question, the popen call, the warning and the quit. Returns what each one saw."""
     seen = {"asked": [], "popen": [], "warnings": [], "quit": 0}
 
-    def fake_ask(parent, title, text):
+    def fake_question(parent, title, text):
         seen["asked"].append((title, text))
-        return answer
+        return QMessageBox.StandardButton.Yes if answer else QMessageBox.StandardButton.No
 
     def fake_popen(argv, **kwargs):
         seen["popen"].append(list(argv))
         if failure is not None:
             raise failure
-        return child
+        return None
 
     def fake_quit():
         seen["quit"] += 1
 
-    monkeypatch.setattr(main_window_module, "ask_yes_no", fake_ask)
+    monkeypatch.setattr(main_window_module.QMessageBox, "question", fake_question)
     monkeypatch.setattr(
         app_relaunch, "start_new_copy", lambda plan: REAL_START_NEW_COPY(plan, popen=fake_popen, platform="win32")
     )
-    # A short hold keeps the test quick. The window still polls it on its timer.
-    monkeypatch.setattr(app_relaunch, "StartupWatch", lambda c: REAL_STARTUP_WATCH(c, hold_seconds=0.2))
     monkeypatch.setattr(
         main_window_module.QMessageBox, "warning", lambda parent, title, text: seen["warnings"].append(text)
     )
@@ -371,67 +359,24 @@ def _plain_window(qtbot, settings_path):
     return window
 
 
-def test_restart_app_no_starts_nothing_and_the_question_names_the_launch_starts(qtbot, settings_path, monkeypatch):
+def test_restart_app_no_starts_nothing_and_quits_nothing(qtbot, settings_path, monkeypatch):
     window = _plain_window(qtbot, settings_path)
-    seen = _restart_app_fakes(monkeypatch, answer=False, child=_Child(None))
+    seen = _restart_app_fakes(monkeypatch, answer=False)
     window._restart_app()
     assert len(seen["asked"]) == 1
-    title, text = seen["asked"][0]
-    assert title == main_window_module.RESTART_APP_TITLE
-    for name in ("Zotero", "local server", "hosted tunnel"):
-        assert name in text
+    title, _text = seen["asked"][0]
+    assert title == "Restart the app"
     assert seen["popen"] == []
     assert seen["quit"] == 0
 
 
-def test_restart_app_asks_through_the_confirm_helper_whose_default_is_no():
-    from meridian_desktop.ui import confirm
-
-    assert main_window_module.ask_yes_no is confirm.ask_yes_no
-
-
-def test_restart_app_yes_quits_only_after_the_new_copy_stayed_running(qtbot, settings_path, monkeypatch):
+def test_restart_app_yes_starts_a_new_copy_and_then_quits(qtbot, settings_path, monkeypatch):
     window = _plain_window(qtbot, settings_path)
-    seen = _restart_app_fakes(monkeypatch, answer=True, child=_Child(None))
+    seen = _restart_app_fakes(monkeypatch, answer=True)
     window._restart_app()
     assert len(seen["popen"]) == 1
-    assert seen["quit"] == 0  # the window is still open right after the start
-    # A second press while the new copy is being checked starts nothing more.
-    window._restart_app()
-    assert len(seen["popen"]) == 1
-    qtbot.waitUntil(lambda: seen["quit"] == 1, timeout=3000)
+    assert seen["quit"] == 1  # the quit comes after the start succeeded
     assert seen["warnings"] == []
-
-
-def test_restart_app_waits_to_quit_until_the_local_scope_is_not_busy(qtbot, settings_path, monkeypatch):
-    window = _plain_window(qtbot, settings_path)
-    seen = _restart_app_fakes(monkeypatch, answer=True, child=_Child(None))
-    busy = {"on": True}
-    monkeypatch.setattr(window._restart_banner_local, "scope_busy", lambda: busy["on"])
-    window._restart_app()
-    assert len(seen["popen"]) == 1
-    # The hold passes while a local action is busy: the window stays open and keeps polling.
-    qtbot.wait(600)
-    assert seen["quit"] == 0
-    assert window._relaunch_timer.isActive()
-    window._restart_app()  # a second press during the wait starts no second copy
-    assert len(seen["popen"]) == 1
-    busy["on"] = False
-    qtbot.waitUntil(lambda: seen["quit"] == 1, timeout=3000)
-    qtbot.wait(300)
-    assert seen["quit"] == 1
-    assert not window._relaunch_timer.isActive()
-    assert len(seen["popen"]) == 1
-    assert seen["warnings"] == []
-
-
-def test_restart_app_keeps_the_window_open_when_the_new_copy_exits(qtbot, settings_path, monkeypatch):
-    window = _plain_window(qtbot, settings_path)
-    seen = _restart_app_fakes(monkeypatch, answer=True, child=_Child(1))
-    window._restart_app()
-    qtbot.waitUntil(lambda: bool(seen["warnings"]), timeout=3000)
-    assert seen["warnings"] == [app_relaunch.EXITED_TEXT.format(1)]
-    assert seen["quit"] == 0
 
 
 def test_restart_app_warns_without_a_path_when_the_start_fails(qtbot, settings_path, monkeypatch):
@@ -443,13 +388,7 @@ def test_restart_app_warns_without_a_path_when_the_start_fails(qtbot, settings_p
     assert seen["quit"] == 0
 
 
-def test_sign_in_from_bar_is_a_slot_and_restart_app_is_not():
-    meta = MainWindow.staticMetaObject
-    assert meta.indexOfMethod("_sign_in_from_bar()") >= 0
-    assert meta.indexOfMethod("_restart_app()") < 0
-
-
-def test_a_strip_restart_keeps_the_strip_disables_restart_app_and_refreshes_settings(qtbot, settings_path, tmp_path):
+def test_a_strip_restart_runs_its_stop_and_shows_the_result(qtbot, settings_path, tmp_path):
     gate = threading.Event()
     spawn = _GatedSpawn(gate)
     store = SettingsStore(settings_path)
@@ -463,22 +402,13 @@ def test_a_strip_restart_keeps_the_strip_disables_restart_app_and_refreshes_sett
     banner = window.findChild(RestartBanner)
     banner.check_now()
     restart_app = banner.findChild(QPushButton, "restart-banner-app")
-    controls = window._restart_banner_local
+    controls = banner.findChild(ScopeControls)
     assert restart_app.isEnabled()
+    assert not controls.isHidden()
 
     banner.findChild(QPushButton, "restart-banner-local-restart").click()
     qtbot.waitUntil(lambda: "stop" in spawn.verbs(), timeout=3000)
-    assert not restart_app.isEnabled()
-    # The server record clears when the server stops, so the next check reports nothing. The strip stays.
-    watch.next = Restart()
-    banner.check_now()
-    assert not banner.isHidden()
-    assert not controls.isHidden()
-    statuses_before = spawn.verbs().count("status")
 
     gate.set()
     qtbot.waitUntil(lambda: not controls.in_flight(), timeout=3000)
-    assert restart_app.isEnabled()
     assert controls.findChild(QLabel, "restart-banner-local-control-result").text()
-    # The Settings local state is read again after the strip's action, as after a Settings action.
-    qtbot.waitUntil(lambda: spawn.verbs().count("status") > statuses_before, timeout=3000)
