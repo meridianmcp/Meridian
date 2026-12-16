@@ -330,7 +330,10 @@ def test_ps1_hook_fails_open_when_meridian_unreachable():
     """The other half of 51f5120f's contract: with no reachable Meridian (the
     ambient default in a sandboxed test run), AskUserQuestion must NOT be
     blocked -- exit 0, so the session can still ask the human something."""
-    r = _run_ps1_hook('{"tool_name":"AskUserQuestion","tool_input":{}}')
+    # Pin MERIDIAN_URL to a closed port. The ambient value can point at a live
+    # Meridian on the developer's machine, which makes the hook correctly block.
+    env = dict(os.environ, MERIDIAN_URL="http://127.0.0.1:1")
+    r = _run_ps1_hook('{"tool_name":"AskUserQuestion","tool_input":{}}', env=env)
     assert r.returncode == 0, f"must fail open when Meridian is unreachable\nstdout: {r.stdout}\nstderr: {r.stderr}"
 
 
