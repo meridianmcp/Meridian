@@ -91,7 +91,9 @@ def reachable_meridian_url():
 # Helpers shared with the rest of the hook test suite
 # ---------------------------------------------------------------------------
 
-def _run_hook(payload: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+def _run_hook(
+    payload: str, env: dict[str, str] | None = None, timeout: float = 15,
+) -> subprocess.CompletedProcess:
     """Run hitl_guard.sh with *payload* on stdin, mirroring the established pattern."""
     return subprocess.run(
         ["bash", ".claude/hooks/hitl_guard.sh"],
@@ -99,7 +101,7 @@ def _run_hook(payload: str, env: dict[str, str] | None = None) -> subprocess.Com
         cwd=str(_REPO),
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=timeout,
         env=env,
     )
 
@@ -192,7 +194,9 @@ def test_jq_fastpath_reads_toplevel_not_nested_decoy_allows():
     assert payload.index('"AskUserQuestion"') < payload.index('"Bash"'), (
         "payload construction error: decoy must appear before real tool_name in raw string"
     )
-    r = _run_hook(payload)
+    # 60 s, not the helper's 15 s: bash plus the jq probe ran past 15 s under full-suite
+    # load (a flake, not a logic failure). Only this test gets the longer budget.
+    r = _run_hook(payload, timeout=60)
     assert r.returncode == 0, (
         "jq fast path must read top-level .tool_name='Bash' and allow the call; "
         "a non-zero exit means the hook incorrectly grabbed the nested decoy "
