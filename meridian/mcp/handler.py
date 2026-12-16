@@ -8074,6 +8074,10 @@ async def _dispatch_mcp_tool(
                     timeout=_COMPLETE_SPRINT_ITEM_DISPATCH_TIMEOUT_S,
                 )
             except asyncio.TimeoutError:
+                # The timed-out dispatch may have left work pending on the shared
+                # connection. Clear it before the re-query reads through the same one.
+                from ..db.sprint_items import _rollback_best_effort  # noqa: PLC0415
+                await _rollback_best_effort(db)
                 _result = await _complete_sprint_item_timeout_response(
                     db, args, _dispatch_correlation_id,
                     time.monotonic() - _dispatch_t0,

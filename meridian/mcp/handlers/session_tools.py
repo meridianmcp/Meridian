@@ -99,6 +99,10 @@ async def handle_checkpoint(
             timeout=30.0,
         )
     except asyncio.TimeoutError:
+        # The timed-out delta handoff may have left work pending on the shared
+        # connection. Clear it before the checkpoint carries on through the same one.
+        from ...db.sprint_items import _rollback_best_effort  # noqa: PLC0415
+        await _rollback_best_effort(db)
         content = "delta handoff timed out"
         _proposal_scope = {}
         _goal_string_out = {}
