@@ -934,7 +934,7 @@ zotero_batch(operations=[{"method": "PATCH", "path": "/v1/items/WXYZ5678", "body
 |-----------|------|----------|-------------|
 | `name` | string | required |  |
 | `execution_mode` | string | optional | Executor posture for sessions on this project. 'autonomous' (default) claims and runs sprint items immediately without asking; 'interactive' asks for direction first. Editable later in dashboard Settings. |
-| `parent_project_id` | string | optional | Optional parent project id — makes this a subproject that inherits the parent's north_star when it has none of its own. Subprojects are one level deep: the parent must exist and must not itself be a subproject. |
+| `parent_project_id` | string | optional | Optional parent project id — makes this a subproject that inherits the parent's north_star when it has none of its own. Subprojects nest at most two levels below a top-level project: the parent must exist and sit at most one level down (a parent that is already a sub-subproject is refused). |
 
 **Example:**
 ```
@@ -980,7 +980,7 @@ merge_project(source_project_id="dup-uuid", target_project_id="keep-uuid")
 |-----------|------|----------|-------------|
 | `name` | string | required |  |
 | `execution_mode` | string | optional | Executor posture for sessions on this project. 'autonomous' (default) claims and runs sprint items immediately without asking; 'interactive' asks for direction first. Editable later in dashboard Settings. |
-| `parent_project_id` | string | optional | Optional parent project id — makes this a subproject that inherits the parent's north_star when it has none of its own. Subprojects are one level deep: the parent must exist and must not itself be a subproject. |
+| `parent_project_id` | string | optional | Optional parent project id — makes this a subproject that inherits the parent's north_star when it has none of its own. Subprojects nest at most two levels below a top-level project: the parent must exist and sit at most one level down (a parent that is already a sub-subproject is refused). |
 
 ---
 

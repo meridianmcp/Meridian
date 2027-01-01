@@ -52,23 +52,48 @@ async def test_set_parent_project_rejects_missing_parent(db):
 
 
 @pytest.mark.asyncio
-async def test_set_parent_project_rejects_two_levels(db):
-    """A parent that is itself a subproject can't be a parent (one level deep)."""
+async def test_set_parent_project_nests_a_grandchild_under_a_subproject(db):
+    """A subproject may take a child: a top → mid → leaf chain is two levels deep."""
     top = await db_module.create_project(db, "pp-top")
     mid = await db_module.create_project(db, "pp-mid", parent_project_id=top["id"])
     leaf = await db_module.create_project(db, "pp-leaf")
-    with pytest.raises(ValueError):
-        await db_module.set_parent_project(db, leaf["id"], mid["id"])
+    moved = await db_module.set_parent_project(db, leaf["id"], mid["id"])
+    assert moved["parent_project_id"] == mid["id"]
 
 
 @pytest.mark.asyncio
-async def test_set_parent_project_rejects_reparenting_a_parent(db):
-    """A project that already HAS subprojects can't become a subproject itself."""
+async def test_set_parent_project_rejects_a_third_level(db):
+    """A parent already two levels down cannot take a subproject (depth cap 2)."""
+    top = await db_module.create_project(db, "pp-cap-top")
+    mid = await db_module.create_project(db, "pp-cap-mid", parent_project_id=top["id"])
+    low = await db_module.create_project(db, "pp-cap-low", parent_project_id=mid["id"])
+    leaf = await db_module.create_project(db, "pp-cap-leaf")
+    with pytest.raises(ValueError, match="levels deep"):
+        await db_module.set_parent_project(db, leaf["id"], low["id"])
+    assert not (await db_module.get_project(db, leaf["id"])).get("parent_project_id")
+
+
+@pytest.mark.asyncio
+async def test_set_parent_project_rejects_a_move_past_the_cap(db):
+    """A project with a subproject below it cannot move under a subproject: its child
+    would land at depth three."""
     a = await db_module.create_project(db, "pp-a")
     _b = await db_module.create_project(db, "pp-b", parent_project_id=a["id"])
-    c = await db_module.create_project(db, "pp-c")
-    with pytest.raises(ValueError):
-        await db_module.set_parent_project(db, a["id"], c["id"])
+    top = await db_module.create_project(db, "pp-move-top")
+    mid = await db_module.create_project(db, "pp-move-mid", parent_project_id=top["id"])
+    with pytest.raises(ValueError, match="subprojects below it"):
+        await db_module.set_parent_project(db, a["id"], mid["id"])
+    assert not (await db_module.get_project(db, a["id"])).get("parent_project_id")
+
+
+@pytest.mark.asyncio
+async def test_set_parent_project_rejects_a_loop(db):
+    """Nesting a project under its own subproject would make a cycle."""
+    x = await db_module.create_project(db, "pp-loop-x")
+    c = await db_module.create_project(db, "pp-loop-c", parent_project_id=x["id"])
+    with pytest.raises(ValueError, match="loop"):
+        await db_module.set_parent_project(db, x["id"], c["id"])
+    assert not (await db_module.get_project(db, x["id"])).get("parent_project_id")
 
 
 # ---------------------------------------------------------------------------
@@ -176,44 +201,50 @@ async def _raw_set_parent(conn, project_id, parent_id):
 
 
 @pytest.mark.asyncio
-async def test_nest_loses_the_race_against_a_child_being_created(db):
-    """x is nested under p while a child is created under x: only one can win, the
-    nest must not turn x into the middle of a two-level chain."""
+async def test_nest_loses_the_race_against_a_grandchild_being_created(db):
+    """x (with child c) is nested under p while a grandchild is created under c: only
+    one can win. The nest must not push that grandchild past the depth cap."""
     p = await db_module.create_project(db, "cas-nest-p")
     x = await db_module.create_project(db, "cas-nest-x")
+    c = await db_module.create_project(db, "cas-nest-c", parent_project_id=x["id"])
 
-    async def create_child_under_x(conn):
-        await _raw_insert_child(conn, "cas-nest-late-child", x["id"])
+    async def create_grandchild_under_c(conn):
+        await _raw_insert_child(conn, "cas-nest-late-gc", c["id"])
 
-    racing = _RaceConn(db, "UPDATE projects SET parent_project_id", create_child_under_x)
+    racing = _RaceConn(db, "UPDATE projects SET parent_project_id", create_grandchild_under_c)
     with pytest.raises(ValueError, match="changed concurrently"):
         await db_module.set_parent_project(racing, x["id"], p["id"])
     assert racing.fired
     assert not (await db_module.get_project(db, x["id"])).get("parent_project_id")  # x stayed top-level
-    # the child that won the race is intact
-    assert (await db_module.get_project(db, "raced-cas-nest-late-child"))["parent_project_id"] == x["id"]
+    # the grandchild that won the race is intact
+    assert (await db_module.get_project(db, "raced-cas-nest-late-gc"))["parent_project_id"] == c["id"]
 
 
 @pytest.mark.asyncio
-async def test_child_create_loses_the_race_against_the_parent_being_nested(db):
-    """The other order: the parent is nested after create_project validated it."""
-    p = await db_module.create_project(db, "cas-kid-p")
+async def test_child_create_loses_the_race_against_the_parent_being_nested_deeper(db):
+    """The other order: the parent is nested under a subproject after create_project
+    validated it, so the new child would land one level past the cap."""
+    z = await db_module.create_project(db, "cas-kid-z")
+    y = await db_module.create_project(db, "cas-kid-y", parent_project_id=z["id"])
     x = await db_module.create_project(db, "cas-kid-x")
 
-    async def nest_x_under_p(conn):
-        await _raw_set_parent(conn, x["id"], p["id"])
+    async def nest_x_under_y(conn):
+        await _raw_set_parent(conn, x["id"], y["id"])
 
-    racing = _RaceConn(db, "INSERT INTO projects", nest_x_under_p)
+    racing = _RaceConn(db, "INSERT INTO projects", nest_x_under_y)
     with pytest.raises(ValueError, match="changed concurrently"):
         await db_module.create_project(racing, "cas-kid-late", parent_project_id=x["id"])
     assert racing.fired
     async with db.execute("SELECT 1 FROM projects WHERE name = ?", ("cas-kid-late",)) as cur:
-        assert await cur.fetchone() is None  # nothing was inserted under the now-nested x
+        assert await cur.fetchone() is None  # nothing was inserted past the cap
 
 
 @pytest.mark.asyncio
-async def test_nest_loses_the_race_against_the_new_parent_being_nested(db):
-    a = await db_module.create_project(db, "cas-par-a")
+async def test_nest_loses_the_race_against_the_new_parent_being_nested_deeper(db):
+    """x is nested under b while b is moved under a subproject: x would land at
+    depth three, so only the first statement's check may win."""
+    z = await db_module.create_project(db, "cas-par-z")
+    a = await db_module.create_project(db, "cas-par-a", parent_project_id=z["id"])
     b = await db_module.create_project(db, "cas-par-b")
     x = await db_module.create_project(db, "cas-par-x")
 
@@ -309,10 +340,66 @@ async def test_create_project_under_a_top_level_parent_still_works(db):
     kid = await db_module.create_project(db, "cas-create-kid", human_id="h1", parent_project_id=p["id"])
     assert kid["parent_project_id"] == p["id"]
     assert kid["creator_human_id"] == "h1"
-    with pytest.raises(ValueError, match="one level deep"):
-        await db_module.create_project(db, "cas-create-grandkid", parent_project_id=kid["id"])
+    grandkid = await db_module.create_project(db, "cas-create-grandkid", parent_project_id=kid["id"])
+    assert grandkid["parent_project_id"] == kid["id"]
+    with pytest.raises(ValueError, match="levels deep"):
+        await db_module.create_project(db, "cas-create-greatkid", parent_project_id=grandkid["id"])
     with pytest.raises(ValueError, match="does not exist"):
         await db_module.create_project(db, "cas-create-nobody", parent_project_id="nope")
+
+
+@pytest.mark.asyncio
+async def test_parent_id_is_exposed_by_list_and_lookup_tools(db):
+    """list_projects and get_project_by_name both report each project's parent id."""
+    from meridian import server as srv
+    top = await db_module.create_project(db, "pp-expose-top")
+    sub = await db_module.create_project(db, "pp-expose-sub", parent_project_id=top["id"])
+    subsub = await db_module.create_project(db, "pp-expose-subsub", parent_project_id=sub["id"])
+
+    listed = {p["id"]: p for p in await db_module.list_project_summaries(db)}
+    assert listed[top["id"]]["parent_project_id"] in (None, "")
+    assert listed[sub["id"]]["parent_project_id"] == top["id"]
+    assert listed[subsub["id"]]["parent_project_id"] == sub["id"]
+
+    found = await srv._dispatch_mcp_tool(
+        "get_project_by_name", {"name": "pp-expose-subsub"}, db, "/tmp",
+    )
+    assert found["id"] == subsub["id"]
+    assert found["parent_project_id"] == sub["id"]
+
+
+@pytest.mark.asyncio
+async def test_subproject_map_walks_two_levels_and_stops_at_the_cap(db):
+    """get_subproject_map returns the subprojects and sub-subprojects of a grant, each
+    mapped to its direct parent, and nothing deeper than the cap."""
+    top = await db_module.create_project(db, "sm-top")
+    sub = await db_module.create_project(db, "sm-sub", parent_project_id=top["id"])
+    subsub = await db_module.create_project(db, "sm-subsub", parent_project_id=sub["id"])
+    unrelated = await db_module.create_project(db, "sm-unrelated")
+
+    mapping = await db_module.get_subproject_map(db, [top["id"]])
+    assert mapping == {sub["id"]: top["id"], subsub["id"]: sub["id"]}
+    assert unrelated["id"] not in mapping
+
+    # a grant on the subproject reaches its own subproject only
+    assert await db_module.get_subproject_map(db, [sub["id"]]) == {subsub["id"]: sub["id"]}
+
+    # a level below the cap is never returned, even through a raw write
+    deep = await db_module.create_project(db, "sm-deep")
+    await _raw_set_parent(db, deep["id"], subsub["id"])
+    assert deep["id"] not in await db_module.get_subproject_map(db, [top["id"]])
+
+
+@pytest.mark.asyncio
+async def test_inherited_north_star_comes_from_the_nearest_ancestor(db):
+    """A sub-subproject with no goal of its own inherits from its parent, or from
+    its top-level project when the parent has no north_star either."""
+    top = await db_module.create_project(db, "ns-chain-top")
+    await db_module.set_goal(db, top["id"], "top goal", north_star="Ship the platform")
+    sub = await db_module.create_project(db, "ns-chain-sub", parent_project_id=top["id"])
+    subsub = await db_module.create_project(db, "ns-chain-subsub", parent_project_id=sub["id"])
+    inherited = await db_module._inherited_north_star(db, subsub["id"])
+    assert inherited == ("Ship the platform", top["id"])
 
 
 @pytest.mark.asyncio

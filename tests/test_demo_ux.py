@@ -1687,10 +1687,16 @@ def test_set_project_parent_route(client):
     assert listing[b_id]["parent_project_id"] == a_id
     assert listing[a_id].get("parent_project_id") in (None, "")
 
-    # One-level-deep guard: a (now a parent) cannot itself become a subproject.
+    # Depth cap is two levels: a (already a parent) may become a subproject of c,
+    # which puts b two levels below c.
     c = client.post("/projects", json={"name": "sub-other-c"})
     c_id = c.json()["id"]
-    guard = client.post(f"/projects/{a_id}/parent", json={"parent_project_id": c_id})
+    nested = client.post(f"/projects/{a_id}/parent", json={"parent_project_id": c_id})
+    assert nested.status_code == 200, nested.text
+    # b now sits at the cap, so a project nested under b is refused.
+    e = client.post("/projects", json={"name": "sub-deep-e"})
+    e_id = e.json()["id"]
+    guard = client.post(f"/projects/{e_id}/parent", json={"parent_project_id": b_id})
     assert guard.status_code == 400, guard.text
 
     # Detach b back to top level.

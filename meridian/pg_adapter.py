@@ -3642,10 +3642,10 @@ async def _migrate_pg_blog_posts_tenant(conn: PostgresConnection) -> None:
 
 
 async def _migrate_pg_project_parent_id(conn: PostgresConnection) -> None:
-    """3b6ff466 — projects.parent_project_id: one-level-deep subprojects.
+    """3b6ff466 — projects.parent_project_id: subprojects, at most two levels deep.
 
-    Nullable self-reference; NULL means a top-level project. The one-level
-    depth rule and parent-exists check are enforced at the app layer
+    Nullable self-reference; NULL means a top-level project. The depth cap
+    and parent-exists check are enforced at the app layer
     (db.create_project). The north_star fall-back to the parent lives in
     db.get_goal so every read-path (get_goal / get_planning_brief /
     get_context_block) inherits it. Idempotent (ADD COLUMN IF NOT EXISTS).

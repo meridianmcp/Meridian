@@ -142,20 +142,27 @@ async def test_expected_delete_serializes_same_connection_hierarchy_changes(spli
     assert await db_module.get_project(d.tenant_db, child) is None
 
 
-async def test_a_depth_two_grandchild_is_never_in_scope(split_dbs):
+async def test_grandchildren_of_a_grant_are_in_scope_but_a_third_level_is_not(split_dbs):
+    """Subprojects nest two levels deep, so a grant on P reaches its subprojects and
+    their subprojects. A project one level below that cap stays out of scope."""
     d = split_dbs
     await d.invite("member", d.ids["P"])
     grandchild = await d.project()
-    await _raw_parent(d.tenant_db, grandchild, d.ids["S1"])  # a race the API now refuses
+    await _raw_parent(d.tenant_db, grandchild, d.ids["S1"])  # P -> S1 -> grandchild
     scope = await d.resolve()
-    assert d.ids["S1"] in scope and grandchild not in scope
+    assert d.ids["S1"] in scope and grandchild in scope
 
-    # a project nested after it gained children is a depth-2 chain too
+    beyond = await d.project()
+    await _raw_parent(d.tenant_db, beyond, grandchild)  # a third level, past the cap
+    scope = await d.resolve()
+    assert beyond not in scope
+
+    # a project nested under the grant, with a child of its own, is within the cap
     nested = await d.project()
     below = await d.project(parent=nested)
     await _raw_parent(d.tenant_db, nested, d.ids["P"])
     scope = await d.resolve()
-    assert nested in scope and below not in scope
+    assert nested in scope and below in scope
 
 
 async def test_a_detached_child_leaves_the_scope(split_dbs):
@@ -185,15 +192,17 @@ async def test_a_subproject_only_member_gets_no_parent_and_no_siblings(split_dbs
     assert scope.parent_of == {}
 
 
-async def test_a_subproject_only_member_cannot_create_under_their_subproject(split_dbs):
-    """The scope reaches S1, but the one-level rule still refuses a child of a
-    subproject, so a subproject-only member has nowhere to create."""
+async def test_a_subproject_only_member_can_nest_one_level_under_their_subproject(split_dbs):
+    """The scope reaches S1, which sits one level below the top. A child of S1 lands
+    at the depth cap, so it is allowed; a child of that child is refused."""
     d = split_dbs
     await d.invite("member", d.ids["S1"])
     scope = await d.resolve()
     assert list(scope) == [d.ids["S1"]]
-    with pytest.raises(ValueError, match="one level"):
-        await db_module.create_project(d.tenant_db, uniq("nested"), parent_project_id=d.ids["S1"])
+    nested = await db_module.create_project(d.tenant_db, uniq("nested"), parent_project_id=d.ids["S1"])
+    assert nested["parent_project_id"] == d.ids["S1"]
+    with pytest.raises(ValueError, match="levels deep"):
+        await db_module.create_project(d.tenant_db, uniq("too-deep"), parent_project_id=nested["id"])
 
 
 async def test_several_grants_are_a_union_with_no_duplicates(split_dbs):
@@ -725,9 +734,9 @@ def test_http_detach_reparent_orphan_and_depth_two_change_the_next_request(split
     assert _tasks(ws, stray).status_code == 200
 
     grandchild = ws.project()
-    ws.run(_raw_parent(ws.owner_db, grandchild, S1))
-    assert _tasks(ws, grandchild).status_code == 403
-    assert _listing(ws) == {P, S1, stray}
+    ws.run(_raw_parent(ws.owner_db, grandchild, S1))  # two levels below the grant
+    assert _tasks(ws, grandchild).status_code == 200
+    assert _listing(ws) == {P, S1, stray, grandchild}
 
     ws.run(db_module.set_parent_project(ws.owner_db, S1, None))  # detached
     assert _tasks(ws, S1).status_code == 403

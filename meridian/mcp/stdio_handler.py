@@ -2177,8 +2177,8 @@ def build_mcp_server():
                         "project": existing,
                     }
                 else:
-                    # 3b6ff466 — optional parent_project_id → one-level-deep
-                    # subproject; an invalid/nested parent raises ValueError.
+                    # 3b6ff466 — optional parent_project_id → subproject (at most two
+                    # levels deep); an invalid or too-deep parent raises ValueError.
                     try:
                         result = await db_module.create_project(
                             db, arguments["name"],

@@ -1175,6 +1175,9 @@ No auth required.
 | `PATCH` | `/projects/{project_id}/organization` | 8db00fcb — set a project's status (active\|parked\|archived) and/or |
 | `GET` | `/projects/{project_id}/orphan_reaper` | f7084ed0 — dashboard-facing status for the orphan-process-reaper Stop |
 | `POST` | `/projects/{project_id}/orphan_reaper/toggle` | f7084ed0 — dashboard opt-in/opt-out for the orphan-process-reaper Stop |
+| `GET` | `/projects/{project_id}/paper-sources` | Where this project's papers live (decision 4efcb687), optionally for one paper_key |
+| `POST` | `/projects/{project_id}/paper-sources` | Record where a paper lives. Body: ``{paper_key, kind, locator, label?}`` |
+| `DELETE` | `/projects/{project_id}/paper-sources/{source_id}` | Remove one recorded source. 404 if it is not this project's |
 | `POST` | `/projects/{project_id}/parent` | 0fed6a42 — set / change / clear a project's parent (subproject hierarchy) |
 | `POST` | `/projects/{project_id}/queue-session` | Queue the next /goal string; it's appended to the next handoff and then |
 | `GET` | `/projects/{project_id}/queued-session` | Return the currently queued next-session goal, or null |

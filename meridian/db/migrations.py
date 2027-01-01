@@ -1588,14 +1588,15 @@ async def _migrate_project_icon(db: aiosqlite.Connection) -> None:
 
 
 async def _migrate_project_parent_id(db: aiosqlite.Connection) -> None:
-    """3b6ff466 — projects.parent_project_id: one-level-deep subprojects.
+    """3b6ff466 — projects.parent_project_id: subprojects, at most two levels deep.
 
     Nullable self-reference to a parent project. A top-level project has
-    parent_project_id = NULL; a subproject points at its (top-level) parent.
-    The hierarchy is enforced ONE level deep at the app layer (create_project
-    rejects a parent that itself has a parent). Isolation is free — everything
-    is already keyed by project_id — so the only behavioural wiring is a
-    north_star fall-back to the parent when a child has none of its own.
+    parent_project_id = NULL; a subproject points at its parent, which may itself
+    be a subproject (depth cap: db.MAX_SUBPROJECT_DEPTH). The hierarchy is
+    enforced at the app layer (create_project refuses a parent that already sits
+    at the cap). Isolation is free — everything is already keyed by project_id —
+    so the only behavioural wiring is a north_star fall-back to the nearest
+    ancestor when a child has none of its own.
 
     The index lives INSIDE this guarded migration (never inline in the
     CREATE_TABLES literal), because an unguarded ``CREATE INDEX ... (parent_

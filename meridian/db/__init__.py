@@ -1423,6 +1423,67 @@ async def init_db(db_path: str) -> aiosqlite.Connection:
     return db
 
 
+# Subprojects nest at most this many levels below a top-level project:
+# top-level (depth 0) -> subproject (depth 1) -> sub-subproject (depth 2).
+MAX_SUBPROJECT_DEPTH = 2
+
+
+async def _ancestor_ids(db: aiosqlite.Connection, project_id: str) -> list[str]:
+    """Return the ancestors of ``project_id``, nearest first (``[]`` when top-level).
+
+    Raises ``ValueError`` when the chain cannot be read as a valid hierarchy: a
+    parent row is missing, the chain loops, or it is deeper than the cap. A caller
+    that builds on the hierarchy never guesses at a chain it cannot see.
+    """
+    ancestors: list[str] = []
+    current = project_id
+    while True:
+        async with db.execute(
+            "SELECT parent_project_id FROM projects WHERE id = ?", (current,)
+        ) as cur:
+            row = await cur.fetchone()
+        if row is None:
+            if current == project_id:
+                raise ValueError(f"project '{project_id}' does not exist")
+            raise ValueError(f"parent project '{current}' does not exist")
+        parent = row["parent_project_id"]
+        if not parent:
+            return ancestors
+        if parent == project_id or parent in ancestors:
+            raise ValueError(f"project hierarchy loops back to '{parent}'")
+        if len(ancestors) >= MAX_SUBPROJECT_DEPTH:
+            raise ValueError(
+                f"project '{project_id}' sits deeper than {MAX_SUBPROJECT_DEPTH} levels"
+            )
+        ancestors.append(parent)
+        current = parent
+
+
+async def _subtree_height(db: aiosqlite.Connection, project_id: str) -> int:
+    """Return how many levels of subprojects sit below ``project_id`` (0 if none).
+
+    Stops one level past the cap, which is enough to tell whether a move would
+    exceed it.
+    """
+    height = 0
+    frontier = [project_id]
+    while frontier and height <= MAX_SUBPROJECT_DEPTH:
+        children: list[str] = []
+        for chunk in _id_chunks(frontier):
+            ph = ", ".join("?" for _ in chunk)
+            async with db.execute(
+                f"SELECT id FROM projects WHERE parent_project_id IN ({ph})",
+                tuple(chunk),
+            ) as cur:
+                rows = await cur.fetchall()
+            children.extend(r["id"] for r in rows)
+        if not children:
+            break
+        height += 1
+        frontier = children
+    return height
+
+
 async def _create_project_unlocked(
     db: aiosqlite.Connection,
     name: str,
@@ -1447,24 +1508,28 @@ async def _create_project_unlocked(
     Existing projects are never touched; this is a creation-time cascade only.
 
     ``parent_project_id`` (3b6ff466) — when given, the new project is a
-    subproject of that parent. The hierarchy is ONE level deep: the parent
-    must exist AND must itself be top-level (its own parent_project_id is
-    NULL) — a grandchild is rejected with ValueError. A subproject with no
-    north_star of its own falls back to its parent's north_star (see
-    ``get_goal``). Top-level projects pass parent_project_id=None (default).
+    subproject of that parent. Subprojects nest at most ``MAX_SUBPROJECT_DEPTH``
+    levels below a top-level project: the parent must exist and sit at most one
+    level down, so a grandchild is allowed and a great-grandchild is rejected with
+    ValueError. A subproject with no north_star of its own falls back to its
+    nearest ancestor's north_star (see ``get_goal``). Top-level projects pass
+    parent_project_id=None (default).
     """
     # 3b6ff466 — validate the subproject parent before inserting anything.
+    # The new project sits one level below its parent, so the parent must sit
+    # above the depth cap already.
     if parent_project_id is not None:
         parent = await get_project(db, parent_project_id)
         if parent is None:
             raise ValueError(
                 f"parent project '{parent_project_id}' does not exist"
             )
-        if parent.get("parent_project_id"):
+        parent_depth = len(await _ancestor_ids(db, parent_project_id))
+        if parent_depth + 1 > MAX_SUBPROJECT_DEPTH:
             raise ValueError(
-                "subprojects are one level deep — cannot nest under a "
-                f"project that is itself a subproject "
-                f"('{parent_project_id}' has a parent)"
+                f"subprojects nest at most {MAX_SUBPROJECT_DEPTH} levels deep — "
+                f"'{parent_project_id}' already sits {parent_depth} level(s) down, "
+                "so it cannot take a subproject"
             )
     # Resolve workspace defaults for seeding (best-effort; never block creation).
     _ws: dict[str, Any] = {}
@@ -1487,21 +1552,24 @@ async def _create_project_unlocked(
         await db.commit()
     else:
         # The check above and this write are two statements. Make the INSERT itself
-        # conditional on the parent still being top-level, so a set_parent_project
-        # that nested the parent in between cannot leave a two-level chain behind.
+        # conditional on the parent still sitting within the depth cap (it is
+        # top-level, or its own parent is), so a set_parent_project that nested the
+        # parent deeper in between cannot push the new child past the cap.
         cur = await db.execute(
             "INSERT INTO projects "
             "(id, name, creator_human_id, execution_mode, parent_project_id) "
             "SELECT ?, ?, ?, ?, ? "
-            "WHERE EXISTS (SELECT 1 FROM projects "
-            "WHERE id = ? AND COALESCE(parent_project_id, '') = '')",
+            "WHERE EXISTS (SELECT 1 FROM projects p "
+            "WHERE p.id = ? AND (COALESCE(p.parent_project_id, '') = '' "
+            "OR EXISTS (SELECT 1 FROM projects g "
+            "WHERE g.id = p.parent_project_id AND COALESCE(g.parent_project_id, '') = '')))",
             (pid, name, human_id, mode, parent_project_id, parent_project_id),
         )
         await db.commit()
         if not cur.rowcount:
             raise ValueError(
                 f"parent project '{parent_project_id}' changed concurrently - "
-                "it is no longer a top-level project"
+                "it can no longer take a subproject"
             )
     # Seed the remaining cascade defaults onto the fresh project row.
     _ci_default = _ws.get("code_intel_enabled_default")
@@ -1839,7 +1907,8 @@ async def list_projects(db: aiosqlite.Connection) -> list[dict[str, Any]]:
 async def list_project_summaries(db: aiosqlite.Connection) -> list[dict[str, Any]]:
     """Return project discovery summaries with sprint metadata, newest first."""
     async with db.execute(
-        "SELECT p.id, p.name, gs.goal_sprint AS sprint, p.created_at "
+        "SELECT p.id, p.name, gs.goal_sprint AS sprint, p.created_at, "
+        "p.parent_project_id AS parent_project_id "
         "FROM projects p "
         "LEFT JOIN goal_states gs "
         "ON gs.project_id = p.id "
@@ -1881,10 +1950,10 @@ async def _set_parent_project_unlocked(
     makes the same relationship editable so retroactively fixing a phantom-duplicate
     (e.g. ms-thesis under Camerer_MS_Graduation) no longer needs a raw DB write.
 
-    Enforces the SAME one-level-deep invariant as ``create_project`` (3b6ff466):
-    the parent must exist and itself be top-level, a project cannot be its own
-    parent, and a project that already HAS subprojects cannot become a subproject
-    (that would create a two-level chain). Pass ``parent_project_id=None`` to
+    Enforces the SAME depth rule as ``create_project`` (3b6ff466): the parent must
+    exist, a project cannot be its own parent or sit above itself in the
+    hierarchy (a loop), and the project together with every subproject below it
+    must stay within ``MAX_SUBPROJECT_DEPTH`` levels. Pass ``parent_project_id=None`` to
     detach (make it top-level again). Validates BEFORE any write; raises
     ``ValueError`` on any violation. Returns the updated project, or ``None`` if
     ``project_id`` does not exist.
@@ -1899,10 +1968,11 @@ async def _set_parent_project_unlocked(
     concurrently")`` is raised. Leave both out for the legacy behavior.
 
     The write itself is ONE conditional UPDATE (not the validation above followed by
-    a blind UPDATE): when nesting it only matches while the project still has no
-    subprojects and the new parent still exists and is top-level, so a project that
-    gained a child, or a parent that was nested, between validation and write is
-    refused with the same ``ValueError`` instead of building a two-level chain.
+    a blind UPDATE): when nesting it only matches while the depth rule still holds
+    (the project has no grandchildren, and the new parent still sits within the cap),
+    so a project that gained a grandchild, or a parent that was nested deeper,
+    between validation and write is refused with the same ``ValueError`` instead of
+    building a chain past the cap.
     On Postgres (read committed) the subquery conditions are evaluated against the
     statement's snapshot, which narrows that window to a single statement rather
     than closing it entirely; the parent comparison is a plain row predicate and
@@ -1935,20 +2005,24 @@ async def _set_parent_project_unlocked(
             raise ValueError(
                 f"parent project '{parent_project_id}' does not exist"
             )
-        if parent.get("parent_project_id"):
+        parent_ancestors = await _ancestor_ids(db, parent_project_id)
+        if project_id in parent_ancestors:
             raise ValueError(
-                "subprojects are one level deep — cannot nest under a project "
-                f"that is itself a subproject ('{parent_project_id}' has a parent)"
+                f"cannot nest '{project_id}' under '{parent_project_id}': "
+                "that would make the hierarchy loop"
             )
-        async with db.execute(
-            "SELECT 1 FROM projects WHERE parent_project_id = ? LIMIT 1",
-            (project_id,),
-        ) as cur:
-            has_children = await cur.fetchone() is not None
-        if has_children:
+        new_depth = len(parent_ancestors) + 1
+        if new_depth > MAX_SUBPROJECT_DEPTH:
             raise ValueError(
-                f"project '{project_id}' has subprojects of its own — cannot make "
-                "it a subproject (subprojects are one level deep)"
+                f"subprojects nest at most {MAX_SUBPROJECT_DEPTH} levels deep — "
+                f"'{parent_project_id}' already sits {len(parent_ancestors)} level(s) down"
+            )
+        height = await _subtree_height(db, project_id)
+        if new_depth + height > MAX_SUBPROJECT_DEPTH:
+            raise ValueError(
+                f"subprojects nest at most {MAX_SUBPROJECT_DEPTH} levels deep — "
+                f"'{project_id}' has {height} level(s) of subprojects below it, which "
+                f"would go past the limit under '{parent_project_id}'"
             )
     sql = "UPDATE projects SET parent_project_id = ? WHERE id = ?"
     params: list[Any] = [parent_project_id, project_id]
@@ -1965,12 +2039,21 @@ async def _set_parent_project_unlocked(
             )
             params.append(current_parent_id)
     if parent_project_id is not None:
+        # The same depth rule as the validation above, re-checked inside the write:
+        # the project has no grandchildren, a project placed under a subproject has
+        # no children of its own, and the new parent sits at most one level down.
         sql += (
-            " AND NOT EXISTS (SELECT 1 FROM projects c WHERE c.parent_project_id = ?)"
+            " AND NOT EXISTS (SELECT 1 FROM projects c JOIN projects gc"
+            " ON gc.parent_project_id = c.id WHERE c.parent_project_id = ?)"
+            " AND (NOT EXISTS (SELECT 1 FROM projects c WHERE c.parent_project_id = ?)"
+            " OR EXISTS (SELECT 1 FROM projects p WHERE p.id = ?"
+            " AND COALESCE(p.parent_project_id, '') = ''))"
             " AND EXISTS (SELECT 1 FROM projects p WHERE p.id = ?"
-            " AND COALESCE(p.parent_project_id, '') = '')"
+            " AND (COALESCE(p.parent_project_id, '') = ''"
+            " OR EXISTS (SELECT 1 FROM projects g WHERE g.id = p.parent_project_id"
+            " AND COALESCE(g.parent_project_id, '') = '')))"
         )
-        params.extend([project_id, parent_project_id])
+        params.extend([project_id, project_id, parent_project_id, parent_project_id])
     cur = await db.execute(sql, tuple(params))
     await db.commit()
     if not cur.rowcount:
@@ -2057,28 +2140,46 @@ async def get_project_family(
 async def get_subproject_map(
     db: aiosqlite.Connection, parent_ids: "list[str] | tuple[str, ...] | set[str]",
 ) -> dict[str, str]:
-    """Return ``{child_id: parent_id}`` for the subprojects of ``parent_ids``.
+    """Return ``{descendant_id: parent_id}`` for the subprojects below ``parent_ids``.
 
-    One level, and only under a parent that still exists AND is top-level: the
-    JOIN means the orphans of a deleted parent grant nothing, and a project that
-    was nested after it gained children (a two-level chain) drops out too, so a
-    caller expanding a member's scope with this fails closed. Uses
-    ``idx_projects_parent``; chunked like ``get_project_family``.
+    Walks down the hierarchy, so a grantee of a top-level project also reaches its
+    subprojects and their subprojects (up to ``MAX_SUBPROJECT_DEPTH`` absolute
+    levels). Each returned id maps to its direct parent, which may itself be a
+    subproject. Fails closed in three places: an id that does not exist, or whose
+    chain above it is broken, expands to nothing; the JOIN drops children of a
+    deleted parent so orphans grant nothing; and nothing deeper than the cap is
+    returned. Chunked like ``get_project_family``.
     """
-    wanted = list(dict.fromkeys(i for i in parent_ids if i))
+    seeds = list(dict.fromkeys(i for i in parent_ids if i))
     out: dict[str, str] = {}
-    for chunk in _id_chunks(wanted):
+    # Each seed expands independently, so chunking the seeds keeps the result the same.
+    # A small grant list is one statement: a recursive walk down from each seed, whose
+    # absolute depth comes from a seed-depth column computed in the same statement.
+    for chunk in _id_chunks(seeds):
         ph = ", ".join("?" for _ in chunk)
         async with db.execute(
-            "SELECT c.id AS id, c.parent_project_id AS parent_project_id "
-            "FROM projects c JOIN projects p ON p.id = c.parent_project_id "
-            f"WHERE c.parent_project_id IN ({ph}) "
-            "AND (p.parent_project_id IS NULL OR p.parent_project_id = '')",
+            "WITH RECURSIVE seed(id, depth) AS ("
+            " SELECT s.id, CASE"
+            "  WHEN COALESCE(s.parent_project_id, '') = '' THEN 0"
+            "  WHEN p1.id IS NULL THEN 2"
+            "  WHEN COALESCE(p1.parent_project_id, '') = '' THEN 1"
+            "  ELSE 2 END"
+            " FROM projects s LEFT JOIN projects p1 ON p1.id = s.parent_project_id"
+            f" WHERE s.id IN ({ph})"
+            "), tree(id, parent_project_id, depth) AS ("
+            " SELECT c.id, c.parent_project_id, seed.depth + 1"
+            " FROM seed JOIN projects c ON c.parent_project_id = seed.id"
+            f" WHERE seed.depth + 1 <= {MAX_SUBPROJECT_DEPTH}"
+            " UNION"
+            " SELECT c.id, c.parent_project_id, tree.depth + 1"
+            " FROM tree JOIN projects c ON c.parent_project_id = tree.id"
+            f" WHERE tree.depth + 1 <= {MAX_SUBPROJECT_DEPTH}"
+            ") SELECT id, parent_project_id FROM tree",
             tuple(chunk),
         ) as cur:
             rows = await cur.fetchall()
         for r in rows:
-            out[r["id"]] = r["parent_project_id"]
+            out.setdefault(r["id"], r["parent_project_id"])
     return out
 
 
@@ -3580,35 +3681,31 @@ async def get_goal(
 async def _inherited_north_star(
     db: aiosqlite.Connection, project_id: str
 ) -> tuple[str, str] | None:
-    """3b6ff466 — resolve a subproject's inherited north_star from its parent.
+    """3b6ff466 — resolve a subproject's inherited north_star from its ancestors.
 
-    Returns ``(parent_north_star, parent_project_id)`` when ``project_id`` is a
-    subproject whose parent has a non-empty north_star, else None. One level
-    deep by construction (create_project rejects grandchildren), so no
-    recursion / cycle handling is needed. Best-effort: a missing
-    ``parent_project_id`` column (pre-migration DB) simply yields no inheritance.
+    Returns ``(ancestor_north_star, ancestor_project_id)`` for the nearest ancestor
+    that has a non-empty north_star, else None. A sub-subproject with no goal of its
+    own therefore inherits through its parent when the parent has none. The chain is
+    at most ``MAX_SUBPROJECT_DEPTH`` long. Best-effort: a missing project, a broken
+    chain, or a pre-migration schema yields no inheritance.
     """
     try:
-        proj = await get_project(db, project_id)
-    except Exception:  # noqa: BLE001 — pre-migration schema → no inheritance
+        ancestors = await _ancestor_ids(db, project_id)
+    except Exception:  # noqa: BLE001 — pre-migration schema, missing or broken chain → no inheritance
         return None
-    if proj is None:
-        return None
-    parent_id = proj.get("parent_project_id")
-    if not parent_id:
-        return None
-    async with db.execute(
-        "SELECT goal_north_star FROM goal_states WHERE project_id = ? "
-        "ORDER BY version DESC LIMIT 1",
-        (parent_id,),
-    ) as cur:
-        prow = await cur.fetchone()
-    if prow is None:
-        return None
-    parent_ns = (prow["goal_north_star"] if isinstance(prow, dict) else prow[0]) or ""
-    if not parent_ns.strip():
-        return None
-    return parent_ns, parent_id
+    for ancestor_id in ancestors:
+        async with db.execute(
+            "SELECT goal_north_star FROM goal_states WHERE project_id = ? "
+            "ORDER BY version DESC LIMIT 1",
+            (ancestor_id,),
+        ) as cur:
+            prow = await cur.fetchone()
+        if prow is None:
+            continue
+        ancestor_ns = (prow["goal_north_star"] if isinstance(prow, dict) else prow[0]) or ""
+        if ancestor_ns.strip():
+            return ancestor_ns, ancestor_id
+    return None
 
 
 # ---------------------------------------------------------------------------

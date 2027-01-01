@@ -8167,16 +8167,20 @@ async def test_create_subproject_rejects_missing_parent(db):
 
 
 @pytest.mark.asyncio
-async def test_create_grandchild_rejected_one_level_deep(db):
-    """Subprojects are ONE level deep — a grandchild (child of a child) is
-    rejected so the hierarchy never nests."""
+async def test_create_grandchild_allowed_great_grandchild_rejected(db):
+    """Subprojects nest at most two levels below a top-level project: a grandchild
+    (child of a subproject) is allowed, and a great-grandchild is refused."""
     parent = await db_module.create_project(db, "gc-parent")
     child = await db_module.create_project(
         db, "gc-child", parent_project_id=parent["id"]
     )
-    with pytest.raises(ValueError, match="one level deep"):
+    grandchild = await db_module.create_project(
+        db, "gc-grandchild", parent_project_id=child["id"]
+    )
+    assert grandchild["parent_project_id"] == child["id"]
+    with pytest.raises(ValueError, match="levels deep"):
         await db_module.create_project(
-            db, "gc-grandchild", parent_project_id=child["id"]
+            db, "gc-great", parent_project_id=grandchild["id"]
         )
 
 
@@ -8544,6 +8548,7 @@ def test_pg_migration_registry_matches_historical_order():
         "_migrate_pg_claim_verification_mode",
         "_migrate_pg_handoff_tokens_consumed_at",
         "_migrate_pg_board_snapshot_revisions",
+        "_migrate_pg_paper_sources",
         "_migrate_pg_wave_runs",
         "_migrate_pg_handoff_tokens_body_hash",
         "_migrate_pg_project_capabilities",
@@ -8602,7 +8607,7 @@ def test_pg_migration_registry_matches_historical_order():
     ]
     # No duplicates across the three groups.
     allnames = core + hosted + late
-    assert len(allnames) == len(set(allnames)) == 178
+    assert len(allnames) == len(set(allnames)) == 179
 
 
 def test_core_schema_literals_have_no_inline_tenant_id_indexes():

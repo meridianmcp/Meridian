@@ -45,8 +45,8 @@ async def handle_create_project(
     existing = await db_module.get_project_by_name(db, args["name"])
     if existing is not None:
         return {"error": f"project '{args['name']}' already exists", "project": existing}
-    # 3b6ff466 — optional parent_project_id makes this a one-level-deep
-    # subproject; an invalid/nested parent raises ValueError → error dict.
+    # 3b6ff466 — optional parent_project_id makes this a subproject (at most two
+    # levels deep); an invalid or too-deep parent raises ValueError → error dict.
     try:
         return await db_module.create_project(
             db, args["name"], execution_mode=args.get("execution_mode"),
@@ -778,6 +778,7 @@ async def handle_get_project_by_name(
         "id": project["id"],
         "name": project["name"],
         "sprint": project.get("sprint"),
+        "parent_project_id": project.get("parent_project_id") or None,
     }
 
 

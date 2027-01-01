@@ -352,15 +352,17 @@ _MCP_TOOLS_LIST: list[dict[str, Any]] = [
      "inputSchema": {"type": "object", "properties": {
          "name": {"type": "string"},
          "execution_mode": {"type": "string", "enum": ["autonomous", "interactive"], "description": "Executor posture for sessions on this project. 'autonomous' (default) claims and runs sprint items immediately without asking; 'interactive' asks for direction first. Editable later in dashboard Settings."},
-         "parent_project_id": {"type": "string", "description": "Optional parent project id — makes this a subproject that inherits the parent's north_star when it has none of its own. Subprojects are one level deep: the parent must exist and must not itself be a subproject."}},
+         "parent_project_id": {"type": "string", "description": "Optional parent project id — makes this a subproject that inherits the parent's north_star when it has none of its own. Subprojects nest at most two levels below a top-level project: the parent must exist and sit at most one level down (a parent that is already a sub-subproject is refused)."}},
          "required": ["name"]}},
     {"name": "set_parent_project", "description":
         "7acb8563 — set, change, or clear a project's parent AFTER creation "
         "(create_project only accepted parent_project_id at creation time). Use this "
         "to retroactively nest a project under another, or to detach it. Enforces the "
-        "one-level-deep invariant (3b6ff466): the parent must exist and be top-level, "
-        "a project can't be its own parent, and a project that already has subprojects "
-        "can't become one. Omit parent (or pass empty) to DETACH — make it top-level. "
+        "depth invariant (3b6ff466): subprojects nest at most two levels below a "
+        "top-level project. The parent must exist and sit at most one level down, "
+        "a project can't be its own parent or nest under its own subproject, and the "
+        "project together with every subproject below it must stay within two levels. "
+        "Omit parent (or pass empty) to DETACH — make it top-level. "
         "Returns the updated project; {error} on an invariant violation.",
      "inputSchema": {"type": "object", "properties": {
          "project_id": {"type": "string"},
