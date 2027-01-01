@@ -29,6 +29,7 @@ import aiosqlite
 
 from meridian import capability_manifest as _capability_manifest
 from meridian import capability_profile as _capability_profile
+from meridian import event_bus as _event_bus
 from meridian.finding_identity import finding_identity as _finding_identity
 from meridian.rights_policy import COMMERCIALIZED, STANDARD_PUBLICATION, RightsPolicyError
 
@@ -270,15 +271,23 @@ def _publish_task(event_type: str, task: dict[str, Any]) -> None:
     project_id = task.get("project_id")
     if not project_id:
         return
+    event = {"type": event_type, "task": task}
+    _deliver_event_local(project_id, event)
+    # Other machines may hold listeners for this project even when this one does not.
+    _event_bus.publish_remote(project_id, event)
+
+
+def _deliver_event_local(project_id: str, event: dict[str, Any]) -> None:
+    """Put one event into every open WebSocket queue for the project in this process.
+    Does not publish to the bus. Remote events arrive here from the subscriber."""
     listeners = _TASK_LISTENERS.get(project_id)
     if not listeners:
         return
-    event = {"type": event_type, "task": task}
     for q in list(listeners):
         try:
             q.put_nowait(event)
         except asyncio.QueueFull:
-            pass
+            _log.warning("WS broadcast queue full for project %s — event dropped", project_id[:8])
 
 
 def _publish_project_event(project_id: str, event_type: str, payload: dict[str, Any]) -> None:
@@ -293,14 +302,10 @@ def _publish_project_event(project_id: str, event_type: str, payload: dict[str, 
         "WS broadcast: type=%s project=%s listeners=%d",
         event_type, project_id[:8], n_listeners,
     )
-    if not listeners:
-        return
     event = {"type": event_type, "project_id": project_id, **payload}
-    for q in list(listeners):
-        try:
-            q.put_nowait(event)
-        except asyncio.QueueFull:
-            _log.warning("WS broadcast queue full for project %s — event dropped", project_id[:8])
+    _deliver_event_local(project_id, event)
+    # Other machines may hold listeners for this project even when this one does not.
+    _event_bus.publish_remote(project_id, event)
 
 
 # 8a665a03 -- the ACCOUNT stream. ``_TASK_LISTENERS`` is keyed by project_id and a dashboard
@@ -584,6 +589,18 @@ CREATE TABLE IF NOT EXISTS project_notes (
     source TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- project_links: a project's links to the outside sources it works from. One row per kind: overleaf (the
+-- Overleaf project id) or folder (a local folder). label is a name people read.
+CREATE TABLE IF NOT EXISTS project_links (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (project_id, kind)
 );
 
 -- v2.4 — hitl_requests: human-in-the-loop coordination queue. Sessions
@@ -1342,6 +1359,7 @@ async def init_db(db_path: str) -> aiosqlite.Connection:
     await _migrate_workspace_claim_verification_mode(db)
     await _migrate_handoff_tokens_consumed_at(db)
     await _migrate_board_snapshot_revisions(db)
+    await _migrate_paper_sources(db)
     await _migrate_wave_runs(db)
     await _migrate_handoff_tokens_body_hash(db)
     await _migrate_project_capabilities(db)
@@ -1405,6 +1423,67 @@ async def init_db(db_path: str) -> aiosqlite.Connection:
     return db
 
 
+# Subprojects nest at most this many levels below a top-level project:
+# top-level (depth 0) -> subproject (depth 1) -> sub-subproject (depth 2).
+MAX_SUBPROJECT_DEPTH = 2
+
+
+async def _ancestor_ids(db: aiosqlite.Connection, project_id: str) -> list[str]:
+    """Return the ancestors of ``project_id``, nearest first (``[]`` when top-level).
+
+    Raises ``ValueError`` when the chain cannot be read as a valid hierarchy: a
+    parent row is missing, the chain loops, or it is deeper than the cap. A caller
+    that builds on the hierarchy never guesses at a chain it cannot see.
+    """
+    ancestors: list[str] = []
+    current = project_id
+    while True:
+        async with db.execute(
+            "SELECT parent_project_id FROM projects WHERE id = ?", (current,)
+        ) as cur:
+            row = await cur.fetchone()
+        if row is None:
+            if current == project_id:
+                raise ValueError(f"project '{project_id}' does not exist")
+            raise ValueError(f"parent project '{current}' does not exist")
+        parent = row["parent_project_id"]
+        if not parent:
+            return ancestors
+        if parent == project_id or parent in ancestors:
+            raise ValueError(f"project hierarchy loops back to '{parent}'")
+        if len(ancestors) >= MAX_SUBPROJECT_DEPTH:
+            raise ValueError(
+                f"project '{project_id}' sits deeper than {MAX_SUBPROJECT_DEPTH} levels"
+            )
+        ancestors.append(parent)
+        current = parent
+
+
+async def _subtree_height(db: aiosqlite.Connection, project_id: str) -> int:
+    """Return how many levels of subprojects sit below ``project_id`` (0 if none).
+
+    Stops one level past the cap, which is enough to tell whether a move would
+    exceed it.
+    """
+    height = 0
+    frontier = [project_id]
+    while frontier and height <= MAX_SUBPROJECT_DEPTH:
+        children: list[str] = []
+        for chunk in _id_chunks(frontier):
+            ph = ", ".join("?" for _ in chunk)
+            async with db.execute(
+                f"SELECT id FROM projects WHERE parent_project_id IN ({ph})",
+                tuple(chunk),
+            ) as cur:
+                rows = await cur.fetchall()
+            children.extend(r["id"] for r in rows)
+        if not children:
+            break
+        height += 1
+        frontier = children
+    return height
+
+
 async def _create_project_unlocked(
     db: aiosqlite.Connection,
     name: str,
@@ -1429,24 +1508,28 @@ async def _create_project_unlocked(
     Existing projects are never touched; this is a creation-time cascade only.
 
     ``parent_project_id`` (3b6ff466) — when given, the new project is a
-    subproject of that parent. The hierarchy is ONE level deep: the parent
-    must exist AND must itself be top-level (its own parent_project_id is
-    NULL) — a grandchild is rejected with ValueError. A subproject with no
-    north_star of its own falls back to its parent's north_star (see
-    ``get_goal``). Top-level projects pass parent_project_id=None (default).
+    subproject of that parent. Subprojects nest at most ``MAX_SUBPROJECT_DEPTH``
+    levels below a top-level project: the parent must exist and sit at most one
+    level down, so a grandchild is allowed and a great-grandchild is rejected with
+    ValueError. A subproject with no north_star of its own falls back to its
+    nearest ancestor's north_star (see ``get_goal``). Top-level projects pass
+    parent_project_id=None (default).
     """
     # 3b6ff466 — validate the subproject parent before inserting anything.
+    # The new project sits one level below its parent, so the parent must sit
+    # above the depth cap already.
     if parent_project_id is not None:
         parent = await get_project(db, parent_project_id)
         if parent is None:
             raise ValueError(
                 f"parent project '{parent_project_id}' does not exist"
             )
-        if parent.get("parent_project_id"):
+        parent_depth = len(await _ancestor_ids(db, parent_project_id))
+        if parent_depth + 1 > MAX_SUBPROJECT_DEPTH:
             raise ValueError(
-                "subprojects are one level deep — cannot nest under a "
-                f"project that is itself a subproject "
-                f"('{parent_project_id}' has a parent)"
+                f"subprojects nest at most {MAX_SUBPROJECT_DEPTH} levels deep — "
+                f"'{parent_project_id}' already sits {parent_depth} level(s) down, "
+                "so it cannot take a subproject"
             )
     # Resolve workspace defaults for seeding (best-effort; never block creation).
     _ws: dict[str, Any] = {}
@@ -1469,21 +1552,24 @@ async def _create_project_unlocked(
         await db.commit()
     else:
         # The check above and this write are two statements. Make the INSERT itself
-        # conditional on the parent still being top-level, so a set_parent_project
-        # that nested the parent in between cannot leave a two-level chain behind.
+        # conditional on the parent still sitting within the depth cap (it is
+        # top-level, or its own parent is), so a set_parent_project that nested the
+        # parent deeper in between cannot push the new child past the cap.
         cur = await db.execute(
             "INSERT INTO projects "
             "(id, name, creator_human_id, execution_mode, parent_project_id) "
             "SELECT ?, ?, ?, ?, ? "
-            "WHERE EXISTS (SELECT 1 FROM projects "
-            "WHERE id = ? AND COALESCE(parent_project_id, '') = '')",
+            "WHERE EXISTS (SELECT 1 FROM projects p "
+            "WHERE p.id = ? AND (COALESCE(p.parent_project_id, '') = '' "
+            "OR EXISTS (SELECT 1 FROM projects g "
+            "WHERE g.id = p.parent_project_id AND COALESCE(g.parent_project_id, '') = '')))",
             (pid, name, human_id, mode, parent_project_id, parent_project_id),
         )
         await db.commit()
         if not cur.rowcount:
             raise ValueError(
                 f"parent project '{parent_project_id}' changed concurrently - "
-                "it is no longer a top-level project"
+                "it can no longer take a subproject"
             )
     # Seed the remaining cascade defaults onto the fresh project row.
     _ci_default = _ws.get("code_intel_enabled_default")
@@ -1821,7 +1907,8 @@ async def list_projects(db: aiosqlite.Connection) -> list[dict[str, Any]]:
 async def list_project_summaries(db: aiosqlite.Connection) -> list[dict[str, Any]]:
     """Return project discovery summaries with sprint metadata, newest first."""
     async with db.execute(
-        "SELECT p.id, p.name, gs.goal_sprint AS sprint, p.created_at "
+        "SELECT p.id, p.name, gs.goal_sprint AS sprint, p.created_at, "
+        "p.parent_project_id AS parent_project_id "
         "FROM projects p "
         "LEFT JOIN goal_states gs "
         "ON gs.project_id = p.id "
@@ -1863,10 +1950,10 @@ async def _set_parent_project_unlocked(
     makes the same relationship editable so retroactively fixing a phantom-duplicate
     (e.g. ms-thesis under Camerer_MS_Graduation) no longer needs a raw DB write.
 
-    Enforces the SAME one-level-deep invariant as ``create_project`` (3b6ff466):
-    the parent must exist and itself be top-level, a project cannot be its own
-    parent, and a project that already HAS subprojects cannot become a subproject
-    (that would create a two-level chain). Pass ``parent_project_id=None`` to
+    Enforces the SAME depth rule as ``create_project`` (3b6ff466): the parent must
+    exist, a project cannot be its own parent or sit above itself in the
+    hierarchy (a loop), and the project together with every subproject below it
+    must stay within ``MAX_SUBPROJECT_DEPTH`` levels. Pass ``parent_project_id=None`` to
     detach (make it top-level again). Validates BEFORE any write; raises
     ``ValueError`` on any violation. Returns the updated project, or ``None`` if
     ``project_id`` does not exist.
@@ -1881,10 +1968,11 @@ async def _set_parent_project_unlocked(
     concurrently")`` is raised. Leave both out for the legacy behavior.
 
     The write itself is ONE conditional UPDATE (not the validation above followed by
-    a blind UPDATE): when nesting it only matches while the project still has no
-    subprojects and the new parent still exists and is top-level, so a project that
-    gained a child, or a parent that was nested, between validation and write is
-    refused with the same ``ValueError`` instead of building a two-level chain.
+    a blind UPDATE): when nesting it only matches while the depth rule still holds
+    (the project has no grandchildren, and the new parent still sits within the cap),
+    so a project that gained a grandchild, or a parent that was nested deeper,
+    between validation and write is refused with the same ``ValueError`` instead of
+    building a chain past the cap.
     On Postgres (read committed) the subquery conditions are evaluated against the
     statement's snapshot, which narrows that window to a single statement rather
     than closing it entirely; the parent comparison is a plain row predicate and
@@ -1917,20 +2005,24 @@ async def _set_parent_project_unlocked(
             raise ValueError(
                 f"parent project '{parent_project_id}' does not exist"
             )
-        if parent.get("parent_project_id"):
+        parent_ancestors = await _ancestor_ids(db, parent_project_id)
+        if project_id in parent_ancestors:
             raise ValueError(
-                "subprojects are one level deep — cannot nest under a project "
-                f"that is itself a subproject ('{parent_project_id}' has a parent)"
+                f"cannot nest '{project_id}' under '{parent_project_id}': "
+                "that would make the hierarchy loop"
             )
-        async with db.execute(
-            "SELECT 1 FROM projects WHERE parent_project_id = ? LIMIT 1",
-            (project_id,),
-        ) as cur:
-            has_children = await cur.fetchone() is not None
-        if has_children:
+        new_depth = len(parent_ancestors) + 1
+        if new_depth > MAX_SUBPROJECT_DEPTH:
             raise ValueError(
-                f"project '{project_id}' has subprojects of its own — cannot make "
-                "it a subproject (subprojects are one level deep)"
+                f"subprojects nest at most {MAX_SUBPROJECT_DEPTH} levels deep — "
+                f"'{parent_project_id}' already sits {len(parent_ancestors)} level(s) down"
+            )
+        height = await _subtree_height(db, project_id)
+        if new_depth + height > MAX_SUBPROJECT_DEPTH:
+            raise ValueError(
+                f"subprojects nest at most {MAX_SUBPROJECT_DEPTH} levels deep — "
+                f"'{project_id}' has {height} level(s) of subprojects below it, which "
+                f"would go past the limit under '{parent_project_id}'"
             )
     sql = "UPDATE projects SET parent_project_id = ? WHERE id = ?"
     params: list[Any] = [parent_project_id, project_id]
@@ -1947,12 +2039,21 @@ async def _set_parent_project_unlocked(
             )
             params.append(current_parent_id)
     if parent_project_id is not None:
+        # The same depth rule as the validation above, re-checked inside the write:
+        # the project has no grandchildren, a project placed under a subproject has
+        # no children of its own, and the new parent sits at most one level down.
         sql += (
-            " AND NOT EXISTS (SELECT 1 FROM projects c WHERE c.parent_project_id = ?)"
+            " AND NOT EXISTS (SELECT 1 FROM projects c JOIN projects gc"
+            " ON gc.parent_project_id = c.id WHERE c.parent_project_id = ?)"
+            " AND (NOT EXISTS (SELECT 1 FROM projects c WHERE c.parent_project_id = ?)"
+            " OR EXISTS (SELECT 1 FROM projects p WHERE p.id = ?"
+            " AND COALESCE(p.parent_project_id, '') = ''))"
             " AND EXISTS (SELECT 1 FROM projects p WHERE p.id = ?"
-            " AND COALESCE(p.parent_project_id, '') = '')"
+            " AND (COALESCE(p.parent_project_id, '') = ''"
+            " OR EXISTS (SELECT 1 FROM projects g WHERE g.id = p.parent_project_id"
+            " AND COALESCE(g.parent_project_id, '') = '')))"
         )
-        params.extend([project_id, parent_project_id])
+        params.extend([project_id, project_id, parent_project_id, parent_project_id])
     cur = await db.execute(sql, tuple(params))
     await db.commit()
     if not cur.rowcount:
@@ -2039,28 +2140,46 @@ async def get_project_family(
 async def get_subproject_map(
     db: aiosqlite.Connection, parent_ids: "list[str] | tuple[str, ...] | set[str]",
 ) -> dict[str, str]:
-    """Return ``{child_id: parent_id}`` for the subprojects of ``parent_ids``.
+    """Return ``{descendant_id: parent_id}`` for the subprojects below ``parent_ids``.
 
-    One level, and only under a parent that still exists AND is top-level: the
-    JOIN means the orphans of a deleted parent grant nothing, and a project that
-    was nested after it gained children (a two-level chain) drops out too, so a
-    caller expanding a member's scope with this fails closed. Uses
-    ``idx_projects_parent``; chunked like ``get_project_family``.
+    Walks down the hierarchy, so a grantee of a top-level project also reaches its
+    subprojects and their subprojects (up to ``MAX_SUBPROJECT_DEPTH`` absolute
+    levels). Each returned id maps to its direct parent, which may itself be a
+    subproject. Fails closed in three places: an id that does not exist, or whose
+    chain above it is broken, expands to nothing; the JOIN drops children of a
+    deleted parent so orphans grant nothing; and nothing deeper than the cap is
+    returned. Chunked like ``get_project_family``.
     """
-    wanted = list(dict.fromkeys(i for i in parent_ids if i))
+    seeds = list(dict.fromkeys(i for i in parent_ids if i))
     out: dict[str, str] = {}
-    for chunk in _id_chunks(wanted):
+    # Each seed expands independently, so chunking the seeds keeps the result the same.
+    # A small grant list is one statement: a recursive walk down from each seed, whose
+    # absolute depth comes from a seed-depth column computed in the same statement.
+    for chunk in _id_chunks(seeds):
         ph = ", ".join("?" for _ in chunk)
         async with db.execute(
-            "SELECT c.id AS id, c.parent_project_id AS parent_project_id "
-            "FROM projects c JOIN projects p ON p.id = c.parent_project_id "
-            f"WHERE c.parent_project_id IN ({ph}) "
-            "AND (p.parent_project_id IS NULL OR p.parent_project_id = '')",
+            "WITH RECURSIVE seed(id, depth) AS ("
+            " SELECT s.id, CASE"
+            "  WHEN COALESCE(s.parent_project_id, '') = '' THEN 0"
+            "  WHEN p1.id IS NULL THEN 2"
+            "  WHEN COALESCE(p1.parent_project_id, '') = '' THEN 1"
+            "  ELSE 2 END"
+            " FROM projects s LEFT JOIN projects p1 ON p1.id = s.parent_project_id"
+            f" WHERE s.id IN ({ph})"
+            "), tree(id, parent_project_id, depth) AS ("
+            " SELECT c.id, c.parent_project_id, seed.depth + 1"
+            " FROM seed JOIN projects c ON c.parent_project_id = seed.id"
+            f" WHERE seed.depth + 1 <= {MAX_SUBPROJECT_DEPTH}"
+            " UNION"
+            " SELECT c.id, c.parent_project_id, tree.depth + 1"
+            " FROM tree JOIN projects c ON c.parent_project_id = tree.id"
+            f" WHERE tree.depth + 1 <= {MAX_SUBPROJECT_DEPTH}"
+            ") SELECT id, parent_project_id FROM tree",
             tuple(chunk),
         ) as cur:
             rows = await cur.fetchall()
         for r in rows:
-            out[r["id"]] = r["parent_project_id"]
+            out.setdefault(r["id"], r["parent_project_id"])
     return out
 
 
@@ -3562,35 +3681,31 @@ async def get_goal(
 async def _inherited_north_star(
     db: aiosqlite.Connection, project_id: str
 ) -> tuple[str, str] | None:
-    """3b6ff466 — resolve a subproject's inherited north_star from its parent.
+    """3b6ff466 — resolve a subproject's inherited north_star from its ancestors.
 
-    Returns ``(parent_north_star, parent_project_id)`` when ``project_id`` is a
-    subproject whose parent has a non-empty north_star, else None. One level
-    deep by construction (create_project rejects grandchildren), so no
-    recursion / cycle handling is needed. Best-effort: a missing
-    ``parent_project_id`` column (pre-migration DB) simply yields no inheritance.
+    Returns ``(ancestor_north_star, ancestor_project_id)`` for the nearest ancestor
+    that has a non-empty north_star, else None. A sub-subproject with no goal of its
+    own therefore inherits through its parent when the parent has none. The chain is
+    at most ``MAX_SUBPROJECT_DEPTH`` long. Best-effort: a missing project, a broken
+    chain, or a pre-migration schema yields no inheritance.
     """
     try:
-        proj = await get_project(db, project_id)
-    except Exception:  # noqa: BLE001 — pre-migration schema → no inheritance
+        ancestors = await _ancestor_ids(db, project_id)
+    except Exception:  # noqa: BLE001 — pre-migration schema, missing or broken chain → no inheritance
         return None
-    if proj is None:
-        return None
-    parent_id = proj.get("parent_project_id")
-    if not parent_id:
-        return None
-    async with db.execute(
-        "SELECT goal_north_star FROM goal_states WHERE project_id = ? "
-        "ORDER BY version DESC LIMIT 1",
-        (parent_id,),
-    ) as cur:
-        prow = await cur.fetchone()
-    if prow is None:
-        return None
-    parent_ns = (prow["goal_north_star"] if isinstance(prow, dict) else prow[0]) or ""
-    if not parent_ns.strip():
-        return None
-    return parent_ns, parent_id
+    for ancestor_id in ancestors:
+        async with db.execute(
+            "SELECT goal_north_star FROM goal_states WHERE project_id = ? "
+            "ORDER BY version DESC LIMIT 1",
+            (ancestor_id,),
+        ) as cur:
+            prow = await cur.fetchone()
+        if prow is None:
+            continue
+        ancestor_ns = (prow["goal_north_star"] if isinstance(prow, dict) else prow[0]) or ""
+        if ancestor_ns.strip():
+            return ancestor_ns, ancestor_id
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -4634,12 +4749,21 @@ async def get_project_owner(
     return row["creator_human_id"]
 
 
+# m4 -- every liveness bump (heartbeat, tool call, keepalive, tunnel touch) is
+# proof the session is working, so it also returns an 'idle' session to 'active'.
+# Before this, a session swept to 'idle' by expire_idle_sessions stayed 'idle'
+# after its next tool call, and the dashboard (isLiveSession needs status 'active')
+# kept rendering a live session as idle. 'closed' and 'archived' are never touched.
+_REVIVE_IDLE_STATUS_SQL = "status = CASE WHEN status = 'idle' THEN 'active' ELSE status END"
+
+
 async def update_session_seen(
     db: aiosqlite.Connection, session_id: str
 ) -> None:
-    """Bump a session's last_seen timestamp to now."""
+    """Bump a session's last_seen timestamp to now, reactivating an idle session."""
     await db.execute(
-        "UPDATE sessions SET last_seen = datetime('now') WHERE id = ?",
+        f"UPDATE sessions SET last_seen = datetime('now'), {_REVIVE_IDLE_STATUS_SQL} "
+        "WHERE id = ?",
         (session_id,),
     )
     await db.commit()
@@ -4669,25 +4793,28 @@ async def heartbeat_session(
     call ``log_task`` often enough to keep the 30 minute TTL fresh.
 
     Optimization: if ``last_seen`` is within 5 minutes (e.g. because a
-    tool call already updated it), skip the write — the session is fresh."""
+    tool call already updated it) and the session is already 'active', skip
+    the write — the session is fresh. An 'idle' session is always written, so
+    the heartbeat also returns it to 'active' (m4)."""
     from datetime import datetime, timezone
     async with db.execute(
-        "SELECT id, last_seen FROM sessions WHERE id = ? AND status != 'closed'",
+        "SELECT id, last_seen, status FROM sessions WHERE id = ? AND status != 'closed'",
         (session_id,),
     ) as cur:
         row = await cur.fetchone()
     if not row:
         return False
     last_seen = (row["last_seen"] if isinstance(row, dict) else row[1]) or ""
+    status = (row["status"] if isinstance(row, dict) else row[2]) or ""
     try:
         ls_dt = datetime.fromisoformat(last_seen.replace(" ", "T")).replace(tzinfo=timezone.utc)
         age_s = (datetime.now(timezone.utc) - ls_dt).total_seconds()
-        if age_s < 300:
-            return True  # fresh from a recent tool call — no-op
+        if age_s < 300 and status != "idle":
+            return True  # fresh from a recent tool call and already active -- no-op
     except (ValueError, AttributeError):
         pass
     cursor = await db.execute(
-        "UPDATE sessions SET last_seen = datetime('now') "
+        f"UPDATE sessions SET last_seen = datetime('now'), {_REVIVE_IDLE_STATUS_SQL} "
         "WHERE id = ? AND status != 'closed'",
         (session_id,),
     )
@@ -4703,12 +4830,13 @@ async def keepalive_sessions(
     Driven by the server's keepalive loop so a session busy on non-MCP work
     (git/bash/file ops) — and therefore making no tool calls — doesn't drift
     past the live window and get mistaken for dead by a coordinating session.
-    Closed/archived rows are skipped. Returns the number of rows refreshed."""
+    An 'idle' session in the batch is returned to 'active' (m4). Closed/archived
+    rows are skipped. Returns the number of rows refreshed."""
     if not session_ids:
         return 0
     placeholders = ", ".join("?" for _ in session_ids)
     cursor = await db.execute(
-        f"UPDATE sessions SET last_seen = datetime('now') "
+        f"UPDATE sessions SET last_seen = datetime('now'), {_REVIVE_IDLE_STATUS_SQL} "
         f"WHERE id IN ({placeholders}) AND status NOT IN ('closed', 'archived')",
         tuple(session_ids),
     )
@@ -4819,7 +4947,8 @@ async def touch_latest_active_session(
     if eligible:
         placeholders = ", ".join("?" for _ in eligible)
         await db.execute(
-            f"UPDATE sessions SET last_seen = datetime('now') WHERE id IN ({placeholders})",
+            f"UPDATE sessions SET last_seen = datetime('now'), {_REVIVE_IDLE_STATUS_SQL} "
+            f"WHERE id IN ({placeholders})",
             tuple(eligible),
         )
         await db.commit()
@@ -11725,6 +11854,82 @@ async def _unique_proposal_nickname(
 _PROJECT_NOTE_KINDS = ("wiki", "insight", "reference", "code", "document", "finding")
 
 
+# ---------------------------------------------------------------- project links
+
+PROJECT_LINK_KINDS = ("overleaf", "folder")
+PROJECT_LINK_MAX_LEN = 300
+_PROJECT_LINK_COLS = "project_id, kind, external_id, label, created_at, updated_at"
+
+
+async def set_project_link(
+    db: aiosqlite.Connection,
+    project_id: str,
+    kind: str,
+    external_id: str,
+    label: str = "",
+) -> dict[str, Any] | None:
+    """Save the project's link of one kind, replacing the link of that kind if there is one.
+
+    ``kind`` is ``overleaf`` (the Overleaf project id) or ``folder`` (a local folder).
+    ``external_id`` is the outside id and ``label`` is a name people read. Unknown kinds,
+    empty or over-long values, and text that looks like a secret raise ValueError, and
+    nothing is written.
+    """
+    if kind not in PROJECT_LINK_KINDS:
+        raise ValueError("link kind must be overleaf or folder")
+    external_id = (external_id or "").strip()
+    label = (label or "").strip()
+    if not external_id or len(external_id) > PROJECT_LINK_MAX_LEN:
+        raise ValueError(f"external_id must be 1 to {PROJECT_LINK_MAX_LEN} characters")
+    if len(label) > PROJECT_LINK_MAX_LEN:
+        raise ValueError(f"label must be at most {PROJECT_LINK_MAX_LEN} characters")
+    from meridian.secret_redaction import check_for_secrets
+
+    check_for_secrets(external_id, context="project link")
+    check_for_secrets(label, context="project link")
+    await db.execute(
+        "DELETE FROM project_links WHERE project_id = ? AND kind = ?",
+        (project_id, kind),
+    )
+    await db.execute(
+        "INSERT INTO project_links (project_id, kind, external_id, label) VALUES (?, ?, ?, ?)",
+        (project_id, kind, external_id, label),
+    )
+    await db.commit()
+    return await get_project_link(db, project_id, kind)
+
+
+async def get_project_link(
+    db: aiosqlite.Connection, project_id: str, kind: str
+) -> dict[str, Any] | None:
+    """The project's link of one kind, or None when it has none."""
+    cursor = await db.execute(
+        f"SELECT {_PROJECT_LINK_COLS} FROM project_links WHERE project_id = ? AND kind = ?",
+        (project_id, kind),
+    )
+    row = await cursor.fetchone()
+    return dict(row) if row else None
+
+
+async def get_project_links(db: aiosqlite.Connection, project_id: str) -> list[dict[str, Any]]:
+    """Every link of the project, ordered by kind."""
+    cursor = await db.execute(
+        f"SELECT {_PROJECT_LINK_COLS} FROM project_links WHERE project_id = ? ORDER BY kind",
+        (project_id,),
+    )
+    return [dict(row) for row in await cursor.fetchall()]
+
+
+async def delete_project_link(db: aiosqlite.Connection, project_id: str, kind: str) -> bool:
+    """Remove the project's link of one kind. True when a row was removed."""
+    cursor = await db.execute(
+        "DELETE FROM project_links WHERE project_id = ? AND kind = ?",
+        (project_id, kind),
+    )
+    await db.commit()
+    return (cursor.rowcount or 0) > 0
+
+
 async def add_project_note(
     db: aiosqlite.Connection,
     project_id: str,
@@ -14591,6 +14796,16 @@ from .sprint_items import (  # noqa: F401
     _compute_integration_order,
 )
 
+
+# Decision 4efcb687 / d4aee9d5 — where each paper lives, one paper per project.
+from .paper_sources import (  # noqa: F401
+    PAPER_SOURCE_KINDS,
+    validate_paper_source,
+    list_paper_sources,
+    get_paper_source,
+    add_paper_source,
+    delete_paper_source,
+)
 
 # ef665ef8 — canonical expanded-board snapshots, revisions, and resume diffs.
 # Imported after sprint_items (needs get_sprint_items/get_sprint_item_pointers/

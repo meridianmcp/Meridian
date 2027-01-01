@@ -1055,6 +1055,8 @@ def test_remote_mcp_project_discovery_tools_return_sprint(client):
         "id": project["id"],
         "name": "meridian-build",
         "sprint": "v1.0.4",
+        # Top-level project: the lookup now exposes the parent id (None here).
+        "parent_project_id": None,
     }
 
 

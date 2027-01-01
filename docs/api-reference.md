@@ -795,6 +795,7 @@ No auth required.
 
 | Method | Path | Description |
 |--------|------|-------------|
+| `GET` | `/compute/offers` | GPU offers from the live RunPod catalog, filtered and sorted server-side |
 | `GET` | `/compute/runpod/check` | Check that the default RunPod credential works (one billing call, one pod-listing call) |
 | `GET` | `/compute/runpod/pods` | List one page (up to 1000) of the account's RunPod pods as summaries |
 
@@ -867,6 +868,9 @@ No auth required.
 
 | Method | Path | Description |
 |--------|------|-------------|
+| `GET` | `/desktop/code/search` | Search the local code index of the configured repository. Loopback only |
+| `GET` | `/desktop/outputs/search` | Search the local outputs index of the configured outputs directory. Loopback only |
+| `GET` | `/desktop/research/runs` | Read research runs from the local store, newest first. Loopback only |
 | `GET` | `/desktop/research/search` | Desktop Search tab: read-only research search across the named sources (loopback only) |
 
 
@@ -966,6 +970,18 @@ No auth required.
 | `GET` | `/hooks/diagnostics` | 34f76536 — live hook-configuration diagnostics for the active repo |
 | `POST` | `/hooks/session-start` | Claude Code / Codex SessionStart hook |
 | `POST` | `/hooks/stop` | Claude Code / Codex Stop hook |
+
+
+### `/inventree`
+
+| Method | Path | Description |
+|--------|------|-------------|
+| `GET` | `/inventree/mcp/{tenant_id}` | 225861b8 — Proxy requests to the tenant's read-only meridian-inventree server |
+| `OPTIONS` | `/inventree/mcp/{tenant_id}` | 225861b8 — Proxy requests to the tenant's read-only meridian-inventree server |
+| `POST` | `/inventree/mcp/{tenant_id}` | 225861b8 — Proxy requests to the tenant's read-only meridian-inventree server |
+| `GET` | `/inventree/mcp/{tenant_id}/{rest:path}` | Proxy sub-path requests to the tenant's read-only meridian-inventree server |
+| `OPTIONS` | `/inventree/mcp/{tenant_id}/{rest:path}` | Proxy sub-path requests to the tenant's read-only meridian-inventree server |
+| `POST` | `/inventree/mcp/{tenant_id}/{rest:path}` | Proxy sub-path requests to the tenant's read-only meridian-inventree server |
 
 
 ### `/journal-style-presets`
@@ -1146,6 +1162,9 @@ No auth required.
 | `PATCH` | `/projects/{project_id}/icon` | G4.17 — set or clear the single-emoji icon for a project |
 | `GET` | `/projects/{project_id}/insights` | Project insights, newest first. ``?horizon=permanent\|year\|quarter`` filters |
 | `POST` | `/projects/{project_id}/insights` | Create a strategic insight (title required; horizon defaults to 'quarter') |
+| `GET` | `/projects/{project_id}/links` | The project's links to outside sources (Overleaf project, local folder), one per kind |
+| `DELETE` | `/projects/{project_id}/links/{kind}` | Remove the project's link of one kind |
+| `PUT` | `/projects/{project_id}/links/{kind}` | Save the project's link of one kind. The body is {"external_id": "...", "label": "..."} |
 | `GET` | `/projects/{project_id}/notes` | Project notes (newest first). ``?tag=X`` filters by tag; ``?query=X`` searches title+body |
 | `POST` | `/projects/{project_id}/notes` | Create a new note. Body: {title, body, tags?} |
 | `DELETE` | `/projects/{project_id}/notes/{note_id}` | Hard-delete a note. Returns 204 or 404 |
@@ -1156,6 +1175,9 @@ No auth required.
 | `PATCH` | `/projects/{project_id}/organization` | 8db00fcb — set a project's status (active\|parked\|archived) and/or |
 | `GET` | `/projects/{project_id}/orphan_reaper` | f7084ed0 — dashboard-facing status for the orphan-process-reaper Stop |
 | `POST` | `/projects/{project_id}/orphan_reaper/toggle` | f7084ed0 — dashboard opt-in/opt-out for the orphan-process-reaper Stop |
+| `GET` | `/projects/{project_id}/paper-sources` | Where this project's papers live (decision 4efcb687), optionally for one paper_key |
+| `POST` | `/projects/{project_id}/paper-sources` | Record where a paper lives. Body: ``{paper_key, kind, locator, label?}`` |
+| `DELETE` | `/projects/{project_id}/paper-sources/{source_id}` | Remove one recorded source. 404 if it is not this project's |
 | `POST` | `/projects/{project_id}/parent` | 0fed6a42 — set / change / clear a project's parent (subproject hierarchy) |
 | `POST` | `/projects/{project_id}/queue-session` | Queue the next /goal string; it's appended to the next handoff and then |
 | `GET` | `/projects/{project_id}/queued-session` | Return the currently queued next-session goal, or null |

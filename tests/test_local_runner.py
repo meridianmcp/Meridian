@@ -332,6 +332,25 @@ def test_detached_true_requests_kill_on_job_close_disabled(state_dir, monkeypatc
     assert runner.detached is True
 
 
+def test_detached_start_gives_the_child_no_console_of_its_own(state_dir, monkeypatch):
+    """A bare CLI start must not allocate a console for the child. The child inherits the CLI's console, and when the
+    CLI exits Windows closes that console: the child gets CTRL_CLOSE_EVENT and is terminated a few seconds later.
+    Observed on this machine: the tunnel printed its first line, reported as started, and was gone within ~25 s. With
+    no console of its own it stayed up for 30 s after the start command returned. A normal (non-detached) runner keeps
+    the console for graceful shutdown."""
+    captured = {}
+
+    def fake_get_default_backend(**kwargs):
+        captured.update(kwargs)
+        return process_lifecycle.PosixProcessGroupBackend()
+
+    monkeypatch.setattr(process_lifecycle, "get_default_backend", fake_get_default_backend)
+    lr.LocalRunner("detached-console-scope", None, state_dir=state_dir, broker=None, detached=True)
+    assert captured["ensure_console_for_graceful_shutdown"] is False
+    lr.LocalRunner("attached-console-scope", None, state_dir=state_dir, broker=None, detached=False)
+    assert captured["ensure_console_for_graceful_shutdown"] is True
+
+
 def test_detached_ignored_when_explicit_backend_supplied(state_dir):
     """An explicitly-supplied backend (every test in this file, and any
     caller with its own lifecycle backend) is never second-guessed by
@@ -775,16 +794,23 @@ def test_recovered_status_reports_recovered_from_stale_pid_field(state_dir, brok
 
 def test_child_crash_is_reported_with_exit_code(state_dir):
     with _make_runner("crash-scope", _exit_cmd(7), state_dir=state_dir, broker=None) as runner:
-        status = runner.start()
-        assert status.child.state is lr.ChildState.CRASHED
+        runner.start()
+        # start() only waits crash_settle_seconds for a fast crash. A freshly
+        # spawned interpreter can still be starting up when that window closes,
+        # so poll for the exit rather than assume it has already happened.
+        assert _wait_until(lambda: runner.status().child.state is lr.ChildState.CRASHED, timeout=10.0)
+        status = runner.status()
         assert status.child.exit_code == 7
         assert status.child.last_exit_reason == "crashed"
 
 
 def test_clean_exit_zero_is_stopped_not_crashed(state_dir):
     with _make_runner("clean-exit-scope", _exit_cmd(0), state_dir=state_dir, broker=None) as runner:
-        status = runner.start()
-        assert status.child.state is lr.ChildState.STOPPED
+        runner.start()
+        # Same reasoning as the crash test above: the readiness window is only
+        # a fast-crash check, so wait for the clean exit to be observed.
+        assert _wait_until(lambda: runner.status().child.state is lr.ChildState.STOPPED, timeout=10.0)
+        status = runner.status()
         assert status.child.exit_code == 0
 
 
@@ -1271,6 +1297,9 @@ def test_doctor_reports_ok_after_a_healthy_start(state_dir, broker):
 def test_doctor_reports_fail_after_a_crash(state_dir):
     with _make_runner("doctor-crash", _exit_cmd(1), state_dir=state_dir, broker=None) as runner:
         runner.start()
+        # Same fixed-window caveat as the crash tests above: wait for the exit
+        # to be observed before asking doctor() to report on it.
+        assert _wait_until(lambda: runner.status().child.state is lr.ChildState.CRASHED, timeout=10.0)
         report = runner.doctor()
         by_name = {c.name: c for c in report.checks}
         assert by_name["child_process"].severity == "fail"

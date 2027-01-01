@@ -25,8 +25,8 @@ class ProjectCreate(BaseModel):
         description=(
             "Optional parent project id (3b6ff466). When set, this project is a "
             "subproject that inherits the parent's north_star when it has none of "
-            "its own. Subprojects are one level deep: the parent must exist and "
-            "must not itself be a subproject."
+            "its own. Subprojects nest at most two levels below a top-level project: "
+            "the parent must exist and sit at most one level down."
         ),
     )
 

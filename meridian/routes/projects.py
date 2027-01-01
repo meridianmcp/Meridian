@@ -284,6 +284,47 @@ async def get_project_settings(project_id: str, request: Request) -> dict[str, A
     return settings
 
 
+@router.get("/projects/{project_id}/links")
+async def list_project_links(project_id: str, request: Request) -> dict[str, Any]:
+    """The project's links to outside sources (Overleaf project, local folder), one per kind."""
+    db = await _db(request)
+    if await db_module.get_project(db, project_id) is None:
+        raise HTTPException(status_code=404, detail="project not found")
+    return {"links": await db_module.get_project_links(db, project_id)}
+
+
+@router.put("/projects/{project_id}/links/{kind}")
+async def set_project_link_route(project_id: str, kind: str, request: Request) -> dict[str, Any]:
+    """Save the project's link of one kind. The body is {"external_id": "...", "label": "..."}."""
+    db = await _db(request)
+    if await db_module.get_project(db, project_id) is None:
+        raise HTTPException(status_code=404, detail="project not found")
+    try:
+        payload = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="body must be JSON") from None
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="body must be a JSON object")
+    try:
+        link = await db_module.set_project_link(
+            db, project_id, kind, payload.get("external_id", ""), payload.get("label", "")
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    return link or {}
+
+
+@router.delete("/projects/{project_id}/links/{kind}", status_code=204)
+async def delete_project_link_route(project_id: str, kind: str, request: Request) -> Response:
+    """Remove the project's link of one kind."""
+    db = await _db(request)
+    if await db_module.get_project(db, project_id) is None:
+        raise HTTPException(status_code=404, detail="project not found")
+    if not await db_module.delete_project_link(db, project_id, kind):
+        raise HTTPException(status_code=404, detail="link not found")
+    return Response(status_code=204)
+
+
 @router.post("/projects/{project_id}/codebase-map")
 async def generate_codebase_map(project_id: str, request: Request) -> dict[str, Any]:
     """5813affe — render a package-level codebase map (graphviz) from the graph

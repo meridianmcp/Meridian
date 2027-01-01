@@ -508,7 +508,7 @@ async def _scoped_project_ids_for_request(request: Request) -> "list[str] | None
     Returns the project ids the caller may reach when they are a *project-scoped*
     member of the workspace they are currently viewing (they switched into a
     workspace they were invited to with a specific project_id): their explicit
-    grants plus the live one-level subprojects of those grants, so a subproject
+    grants plus the live subprojects of those grants, down to the depth cap, so a subproject
     created later is reachable on the next request. The list is a
     :class:`member_policy.ScopedProjectIds`, which also carries the member's
     effective policy (what they may do inside the scope); consumers that only

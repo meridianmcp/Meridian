@@ -352,15 +352,17 @@ _MCP_TOOLS_LIST: list[dict[str, Any]] = [
      "inputSchema": {"type": "object", "properties": {
          "name": {"type": "string"},
          "execution_mode": {"type": "string", "enum": ["autonomous", "interactive"], "description": "Executor posture for sessions on this project. 'autonomous' (default) claims and runs sprint items immediately without asking; 'interactive' asks for direction first. Editable later in dashboard Settings."},
-         "parent_project_id": {"type": "string", "description": "Optional parent project id — makes this a subproject that inherits the parent's north_star when it has none of its own. Subprojects are one level deep: the parent must exist and must not itself be a subproject."}},
+         "parent_project_id": {"type": "string", "description": "Optional parent project id — makes this a subproject that inherits the parent's north_star when it has none of its own. Subprojects nest at most two levels below a top-level project: the parent must exist and sit at most one level down (a parent that is already a sub-subproject is refused)."}},
          "required": ["name"]}},
     {"name": "set_parent_project", "description":
         "7acb8563 — set, change, or clear a project's parent AFTER creation "
         "(create_project only accepted parent_project_id at creation time). Use this "
         "to retroactively nest a project under another, or to detach it. Enforces the "
-        "one-level-deep invariant (3b6ff466): the parent must exist and be top-level, "
-        "a project can't be its own parent, and a project that already has subprojects "
-        "can't become one. Omit parent (or pass empty) to DETACH — make it top-level. "
+        "depth invariant (3b6ff466): subprojects nest at most two levels below a "
+        "top-level project. The parent must exist and sit at most one level down, "
+        "a project can't be its own parent or nest under its own subproject, and the "
+        "project together with every subproject below it must stay within two levels. "
+        "Omit parent (or pass empty) to DETACH — make it top-level. "
         "Returns the updated project; {error} on an invariant violation.",
      "inputSchema": {"type": "object", "properties": {
          "project_id": {"type": "string"},
@@ -2994,6 +2996,15 @@ _MCP_TOOLS_LIST: list[dict[str, Any]] = [
                     "description": "Filter: omit for pending+recent-answered (default), 'pending', 'answered', 'dismissed', or 'all'."},
          "limit": {"type": "integer", "description": "Max results, default 50."}},
          "required": []}},
+    {"name": "list_decisions", "description":
+        "Read-only: list open human decisions for a project: pending HITL questions that carry "
+        "answer options. Each entry has its numbered options, the recommended option, the urgency, "
+        "and whether a human must answer (require_human). Answer one with answer_hitl.",
+     "inputSchema": {"type": "object", "properties": {
+         "project_id": {"type": "string"},
+         "project_name": {"type": "string", "description": "Project name — an alternative to project_id; resolved to the id internally. project_id wins if both are given."},
+         "limit": {"type": "integer", "description": "Max decisions, default 200."}},
+         "required": []}},
     {"name": "answer_hitl", "description":
         "Answer a pending HITL request programmatically. Marks it answered so "
         "the waiting session can resume. Use list_hitl_requests to find request IDs.",
@@ -4912,17 +4923,16 @@ _MCP_TOOLS_LIST: list[dict[str, Any]] = [
     {"name": "zotero_create_collection", "description":
         "Creates a collection named `name` in the local Zotero library, under `parent_key` when it is given and at the "
         "top level when it is not. Returns the new collection key. Writes to the Zotero library on this machine only, "
-        "through the Zotero Bridge plugin. A grant prompt may appear in the Zotero desktop app the first time, and a "
-        "person must approve it; the call waits for that answer. Local only: refused on hosted Meridian.",
+        "through the Zotero Bridge plugin. Writes need only the bridge token: no Zotero prompt appears. Local only: "
+        "refused on hosted Meridian.",
      "inputSchema": {"type": "object", "properties": {
          "name": {"type": "string", "description": "Name of the new collection. Must not be blank."},
          "parent_key": {"type": "string", "description": "Optional. The 8-character key of the collection to create this one under. Omit it to create the collection at the top level."}},
          "required": ["name"]}},
     {"name": "zotero_move_collection", "description":
         "Moves the collection `key` under `parent_key`. Omit `parent_key` or pass null to move it to the top level. "
-        "Writes to the Zotero library on this machine only, through the Zotero Bridge plugin. A grant prompt may appear "
-        "in the Zotero desktop app the first time, and a person must approve it; the call waits for that answer. Local "
-        "only: refused on hosted Meridian.",
+        "Writes to the Zotero library on this machine only, through the Zotero Bridge plugin. Writes need only the bridge "
+        "token: no Zotero prompt appears. Local only: refused on hosted Meridian.",
      "inputSchema": {"type": "object", "properties": {
          "key": {"type": "string", "description": "The 8-character key of the collection to move."},
          "parent_key": {"type": ["string", "null"], "description": "Optional. The 8-character key of the new parent collection. Omit it or pass null to move the collection to the top level."}},
@@ -4930,9 +4940,8 @@ _MCP_TOOLS_LIST: list[dict[str, Any]] = [
     {"name": "zotero_move_item", "description":
         "Adds a Zotero item to the collections in `add_collections` and removes it from the collections in "
         "`remove_collections`. Give at least one collection in either list. A collection cannot be in both lists. "
-        "Writes to the Zotero library on this machine only, through the Zotero Bridge plugin. A grant prompt may appear "
-        "in the Zotero desktop app the first time, and a person must approve it; the call waits for that answer. Local "
-        "only: refused on hosted Meridian.",
+        "Writes to the Zotero library on this machine only, through the Zotero Bridge plugin. Writes need only the bridge "
+        "token: no Zotero prompt appears. Local only: refused on hosted Meridian.",
      "inputSchema": {"type": "object", "properties": {
          "item_key": {"type": "string", "description": "The 8-character key of the item to move."},
          "add_collections": {"type": "array", "items": {"type": "string"}, "description": "Optional. Keys of the collections to add the item to."},
@@ -4941,9 +4950,8 @@ _MCP_TOOLS_LIST: list[dict[str, Any]] = [
     {"name": "zotero_create_webpage", "description":
         "Creates a webpage item in the local Zotero library with the given title and absolute http or https URL. With "
         "`collection_keys`, the item is added to those collections. Returns the new item key. Writes to the Zotero "
-        "library on this machine only, through the Zotero Bridge plugin. A grant prompt may appear in the Zotero desktop "
-        "app the first time, and a person must approve it; the call waits for that answer. Local only: refused on "
-        "hosted Meridian.",
+        "library on this machine only, through the Zotero Bridge plugin. Writes need only the bridge token: no Zotero "
+        "prompt appears. Local only: refused on hosted Meridian.",
      "inputSchema": {"type": "object", "properties": {
          "title": {"type": "string", "description": "Title of the webpage item. Must not be blank."},
          "url": {"type": "string", "description": "Absolute http or https URL of the page. It must not contain spaces."},
@@ -4954,8 +4962,8 @@ _MCP_TOOLS_LIST: list[dict[str, Any]] = [
         "to a file that starts with %PDF-. Files of 24 MiB or less are imported into Zotero. Larger files are linked by "
         "path, and the bridge decides whether it may link them. Returns status already_attached, with nothing written, "
         "when the item already has a PDF attachment. Writes to the Zotero library on this machine only, through the "
-        "Zotero Bridge plugin. A grant prompt may appear in the Zotero desktop app the first time, and a person must "
-        "approve it; the call waits for that answer. Local only: refused on hosted Meridian.",
+        "Zotero Bridge plugin. Writes need only the bridge token: no Zotero prompt appears. Local only: refused on hosted "
+        "Meridian.",
      "inputSchema": {"type": "object", "properties": {
          "item_key": {"type": "string", "description": "The 8-character key of the parent item."},
          "path": {"type": "string", "description": "Absolute path to the PDF file on this machine."},
@@ -4965,8 +4973,8 @@ _MCP_TOOLS_LIST: list[dict[str, Any]] = [
         "Adds a child note holding `html` to the Zotero item `parent_key`. The note carries `dedup_marker`, which must be "
         "8 to 128 letters, digits, dots, underscores or hyphens. If a child note of that item already carries the marker, "
         "nothing is written and the result is status already_present. Writes to the Zotero library on this machine only, "
-        "through the Zotero Bridge plugin. A grant prompt may appear in the Zotero desktop app the first time, and a "
-        "person must approve it; the call waits for that answer. Local only: refused on hosted Meridian.",
+        "through the Zotero Bridge plugin. Writes need only the bridge token: no Zotero prompt appears. Local only: refused "
+        "on hosted Meridian.",
      "inputSchema": {"type": "object", "properties": {
          "parent_key": {"type": "string", "description": "The 8-character key of the parent item."},
          "html": {"type": "string", "description": "HTML content of the note."},
@@ -4980,8 +4988,8 @@ _MCP_TOOLS_LIST: list[dict[str, Any]] = [
         "and /restore; POST and DELETE /v1/collections/<key>/items. Every other route or method is refused before anything "
         "is sent, including grant routes, the status route, attachments, tag renames and BibTeX imports (attach a PDF with "
         "zotero_attach_pdf). All operations apply or none do. Writes to the Zotero library on this machine only, through "
-        "the Zotero Bridge plugin. A grant prompt may appear in the Zotero desktop app the first time, and a person must "
-        "approve it; the call waits for that answer. Local only: refused on hosted Meridian.",
+        "the Zotero Bridge plugin. Writes need only the bridge token: no Zotero prompt appears. Local only: refused on "
+        "hosted Meridian.",
      "inputSchema": {"type": "object", "properties": {
          "operations": {"type": "array", "minItems": 1, "maxItems": 200, "description": "The operations to run, in order.",
              "items": {"type": "object", "properties": {
@@ -5051,7 +5059,7 @@ _READ_ONLY_TOOLS = {
     "list_guidestones", "load_guidestone",
     "get_experiment", "list_experiments", "get_experiment_run", "list_experiment_runs",
     "get_experiment_events",
-    "list_hitl_requests", "list_sessions", "get_sprint_notes",
+    "list_hitl_requests", "list_decisions", "list_sessions", "get_sprint_notes",
     "get_session_log", "get_session_activity", "get_connection_log", "get_server_logs",
     "search_server_logs", "get_server_log_checkpoint",
     "idle_until_session_done", "generate_handoff", "load_handoff",
@@ -5358,6 +5366,7 @@ _TOOL_CATEGORY: dict[str, str] = {
     "request_hitl":     "hitl",
     "get_hitl_request": "hitl",
     "list_hitl_requests": "hitl",
+    "list_decisions": "hitl",
     "answer_hitl":      "hitl",
     "dismiss_hitl":     "hitl",
     # workspace-level
@@ -5742,6 +5751,7 @@ _TOOL_ROLE_RELEVANCE: dict[str, str] = {
     "request_hitl":              "both",
     "get_hitl_request":          "both",
     "list_hitl_requests":        "both",
+    "list_decisions":            "both",
     "answer_hitl":               "both",
     "dismiss_hitl":              "both",
     "search_code_semantic":      "both",
@@ -5917,6 +5927,7 @@ _TOOL_WORKFLOW_TIER: dict[str, str] = {
     # hitl management
     "get_hitl_request":           "common-support",
     "list_hitl_requests":         "common-support",
+    "list_decisions":             "common-support",
     "answer_hitl":                "common-support",
     "dismiss_hitl":               "common-support",
     # file-locking (claim sequence per AGENTS.md)
@@ -6095,6 +6106,7 @@ _TITLE_OVERRIDES: dict[str, str] = {
     "request_hitl": "Request HITL",
     "get_hitl_request": "Get HITL Request",
     "list_hitl_requests": "List HITL Requests",
+    "list_decisions": "List Decisions",
     "answer_hitl": "Answer HITL",
     "dismiss_hitl": "Dismiss HITL",
     "update_md_section": "Update Markdown Section",

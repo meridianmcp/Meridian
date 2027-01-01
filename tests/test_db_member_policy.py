@@ -566,15 +566,18 @@ async def test_get_subproject_map_one_level_under_top_level_parents(anydb):
 
 
 @pytest.mark.asyncio
-async def test_get_subproject_map_excludes_depth_two_chains(anydb):
+async def test_get_subproject_map_walks_grandchildren_and_stops_at_the_cap(anydb):
     db = anydb
     top = await _project(db, "d2-top")
     mid = await _project(db, "d2-mid", parent=top)
     leaf = await _project(db, "d2-leaf")
-    await _raw_set_parent(db, leaf, mid)  # the two-level chain the API refuses to build
+    await _raw_set_parent(db, leaf, mid)  # a grandchild of top: two levels deep
 
-    assert await db_module.get_subproject_map(db, [top]) == {mid: top}  # leaf is not reachable via top
-    assert await db_module.get_subproject_map(db, [mid]) == {}  # mid is not a top-level parent
+    assert await db_module.get_subproject_map(db, [top]) == {mid: top, leaf: mid}
+    assert await db_module.get_subproject_map(db, [mid]) == {leaf: mid}
+    deeper = await _project(db, "d2-deeper")
+    await _raw_set_parent(db, deeper, leaf)  # a third level, past the cap
+    assert deeper not in await db_module.get_subproject_map(db, [top])
 
 
 @pytest.mark.asyncio

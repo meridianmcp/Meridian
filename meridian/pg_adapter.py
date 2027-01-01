@@ -1254,6 +1254,17 @@ CREATE TABLE IF NOT EXISTS project_notes (
     updated_at TEXT NOT NULL DEFAULT ({_TS})
 );
 
+-- project_links: a project's links to the outside sources it works from (see the SQLite schema).
+CREATE TABLE IF NOT EXISTS project_links (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT ({_TS}),
+    updated_at TEXT NOT NULL DEFAULT ({_TS}),
+    PRIMARY KEY (project_id, kind)
+);
+
 CREATE INDEX IF NOT EXISTS idx_goal_project ON goal_states(project_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id, status);
 CREATE INDEX IF NOT EXISTS idx_tasks_project ON task_log(project_id, created_at DESC);
@@ -3631,10 +3642,10 @@ async def _migrate_pg_blog_posts_tenant(conn: PostgresConnection) -> None:
 
 
 async def _migrate_pg_project_parent_id(conn: PostgresConnection) -> None:
-    """3b6ff466 — projects.parent_project_id: one-level-deep subprojects.
+    """3b6ff466 — projects.parent_project_id: subprojects, at most two levels deep.
 
-    Nullable self-reference; NULL means a top-level project. The one-level
-    depth rule and parent-exists check are enforced at the app layer
+    Nullable self-reference; NULL means a top-level project. The depth cap
+    and parent-exists check are enforced at the app layer
     (db.create_project). The north_star fall-back to the parent lives in
     db.get_goal so every read-path (get_goal / get_planning_brief /
     get_context_block) inherits it. Idempotent (ADD COLUMN IF NOT EXISTS).
@@ -4903,6 +4914,29 @@ async def _migrate_pg_board_snapshot_revisions(conn: PostgresConnection) -> None
     )
 
 
+async def _migrate_pg_paper_sources(conn: PostgresConnection) -> None:
+    """Decision 4efcb687 — paper_sources (mirrors SQLite): where each paper lives.
+
+    One row per (project, paper, kind, locator). Deleting a project removes its rows
+    through the foreign key. Idempotent. Mirrors migrations._migrate_paper_sources.
+    """
+    await conn.executescript(
+        "CREATE TABLE IF NOT EXISTS paper_sources ("
+        "    id TEXT PRIMARY KEY,"
+        "    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,"
+        "    paper_key TEXT NOT NULL,"
+        "    kind TEXT NOT NULL CHECK (kind IN ('overleaf','local','onedrive','docx')),"
+        "    locator TEXT NOT NULL,"
+        "    label TEXT,"
+        "    created_at TEXT NOT NULL,"
+        "    updated_at TEXT NOT NULL,"
+        "    UNIQUE (project_id, paper_key, kind, locator)"
+        ");"
+        "CREATE INDEX IF NOT EXISTS idx_paper_sources_project_key "
+        "ON paper_sources(project_id, paper_key);"
+    )
+
+
 async def _migrate_pg_wave_runs(conn: PostgresConnection) -> None:
     """2a654cb0 — wave_runs / wave_run_events / wave_run_children (mirrors SQLite).
 
@@ -6085,6 +6119,7 @@ _PG_MIGRATIONS_LATE = (
     _migrate_pg_claim_verification_mode,
     _migrate_pg_handoff_tokens_consumed_at,
     _migrate_pg_board_snapshot_revisions,
+    _migrate_pg_paper_sources,
     _migrate_pg_wave_runs,
     _migrate_pg_handoff_tokens_body_hash,
     _migrate_pg_project_capabilities,

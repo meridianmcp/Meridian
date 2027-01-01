@@ -133,9 +133,12 @@ def reset_redis_client_cache() -> None:
     with the clean client cache. Existing callers of this fixture-style
     reset are unaffected — the additional state is purely new.
     """
-    global _redis_client, _redis_unavailable
+    global _redis_client, _redis_unavailable, _last_count_flush_monotonic
     _redis_client = None
     _redis_unavailable = False
+    _last_count_flush_monotonic = time.monotonic()
+    _pending_command_counts.clear()
+    _persisted_budget_cache.clear()
     _redis_diag_state.update({
         "connection_generation": 0,
         "publish_attempts": 0,
@@ -274,12 +277,33 @@ async def publish_session_message(
         return False
 
 
-async def _get_redis_commands_used(db: Any, tenant_id: str) -> int:
-    """Read the current-month redis_commands_used counter for a tenant.
+# Batched per-tenant Redis command counter (write-behind).
+#
+# Each Redis command used to cost one UPDATE on the tenant row plus a commit.
+# Increments now accumulate in this process and reach tenants.redis_commands_used
+# in one UPDATE per tenant per flush (flush_pending_redis_command_counts, run on
+# a timer and before the overage check). Budget reads return the last persisted
+# value plus the unflushed local delta, so the gate is exact within one process.
+# Across several machines it undercounts by at most one flush window per machine.
+_pending_command_counts: dict[str, int] = {}
+_persisted_budget_cache: dict[str, tuple[int, float]] = {}
+_BUDGET_READ_TTL_SECONDS = 60.0
 
-    Returns 0 on any error (safe-open: prefer under-counting to blocking).
+
+async def _get_redis_commands_used(db: Any, tenant_id: str) -> int:
+    """Return the tenant's current-month Redis command count, including the
+    increments this process has not flushed yet.
+
+    The persisted value is read at most once per _BUDGET_READ_TTL_SECONDS per
+    tenant. On a read error it returns only the local unflushed delta
+    (safe-open: prefer under-counting to blocking).
     Supports both dict-row (Postgres) and aiosqlite Row (SQLite) result types.
     """
+    pending = _pending_command_counts.get(tenant_id, 0)
+    now = time.monotonic()
+    cached = _persisted_budget_cache.get(tenant_id)
+    if cached is not None and now - cached[1] < _BUDGET_READ_TTL_SECONDS:
+        return cached[0] + pending
     try:
         async with db.execute(
             "SELECT redis_commands_used FROM tenants WHERE id = ?",
@@ -287,25 +311,92 @@ async def _get_redis_commands_used(db: Any, tenant_id: str) -> int:
         ) as cur:
             row = await cur.fetchone()
         if row is None:
-            return 0
-        val = row["redis_commands_used"] if isinstance(row, dict) else row[0]
-        return int(val or 0)
+            persisted = 0
+        else:
+            val = row["redis_commands_used"] if isinstance(row, dict) else row[0]
+            persisted = int(val or 0)
     except Exception:  # noqa: BLE001
-        return 0
+        return pending
+    _persisted_budget_cache[tenant_id] = (persisted, now)
+    return persisted + pending
 
 
 async def _increment_redis_commands(db: Any, tenant_id: str) -> None:
-    """Atomically increment redis_commands_used by 1 for a tenant."""
-    await db.execute(
-        "UPDATE tenants SET redis_commands_used = COALESCE(redis_commands_used, 0) + 1 "
-        "WHERE id = ?",
-        (tenant_id,),
-    )
+    """Count one Redis command for a tenant. The count is buffered in process
+    and written by flush_pending_redis_command_counts. ``db`` is kept in the
+    signature for existing callers and is not used here."""
+    _pending_command_counts[tenant_id] = _pending_command_counts.get(tenant_id, 0) + 1
+
+
+async def flush_pending_redis_command_counts(db: Any) -> int:
+    """Write buffered command counts to tenants.redis_commands_used, one UPDATE
+    per tenant. Returns the number of commands flushed. A tenant whose UPDATE
+    fails keeps its count buffered for the next flush. Never raises.
+
+    Increments that arrive while the flush awaits are kept: only the amount
+    that was written is subtracted from the buffer.
+    """
+    if not _pending_command_counts:
+        return 0
+    snapshot = dict(_pending_command_counts)
+    applied: dict[str, int] = {}
+    for tenant_id, count in snapshot.items():
+        try:
+            await db.execute(
+                "UPDATE tenants SET redis_commands_used = COALESCE(redis_commands_used, 0) + ? "
+                "WHERE id = ?",
+                (count, tenant_id),
+            )
+            applied[tenant_id] = count
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "redis_bridge: command-count flush failed for one tenant; kept buffered",
+                exc_info=True,
+            )
+    if not applied:
+        return 0
     # aiosqlite needs an explicit commit; psycopg3 is autocommit so this is a no-op there.
     try:
         await db.commit()
     except Exception:  # noqa: BLE001
         pass
+    total = 0
+    for tenant_id, count in applied.items():
+        remaining = _pending_command_counts.get(tenant_id, 0) - count
+        if remaining > 0:
+            _pending_command_counts[tenant_id] = remaining
+        else:
+            _pending_command_counts.pop(tenant_id, None)
+        # Next budget read must see the flushed value, not the cached one.
+        _persisted_budget_cache.pop(tenant_id, None)
+        total += count
+    return total
+
+
+# Flush cadence for the command counter. The keepalive tick is every 60 s, but a
+# tick should only reach the database when a window has elapsed or enough
+# commands are buffered. Shutdown and the overage check flush unconditionally.
+REDIS_COUNT_FLUSH_WINDOW_S = float(os.environ.get("MERIDIAN_REDIS_COUNT_FLUSH_S", "1800"))
+REDIS_COUNT_FLUSH_THRESHOLD = int(os.environ.get("MERIDIAN_REDIS_COUNT_FLUSH_THRESHOLD", "500"))
+_last_count_flush_monotonic = time.monotonic()
+
+
+async def maybe_flush_pending_redis_command_counts(db: Any) -> int:
+    """Flush buffered counts only when the window has elapsed or the buffer has
+    reached REDIS_COUNT_FLUSH_THRESHOLD. Otherwise return 0 with no database
+    work, so an idle process never wakes the database for this counter."""
+    global _last_count_flush_monotonic
+    pending = sum(_pending_command_counts.values())
+    if pending == 0:
+        return 0
+    now = time.monotonic()
+    window_elapsed = (now - _last_count_flush_monotonic) >= REDIS_COUNT_FLUSH_WINDOW_S
+    if not window_elapsed and pending < REDIS_COUNT_FLUSH_THRESHOLD:
+        return 0
+    flushed = await flush_pending_redis_command_counts(db)
+    if flushed:
+        _last_count_flush_monotonic = now
+    return flushed
 
 
 def _fire_admin_alert_background(tenant_id: str, used: int) -> None:

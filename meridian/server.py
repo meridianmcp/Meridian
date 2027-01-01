@@ -280,10 +280,48 @@ SESSION_KEEPALIVE_TTL_S = int(os.environ.get("MERIDIAN_KEEPALIVE_TTL_S", "300"))
 # session_id -> monotonic timestamp of the last activity that proved liveness.
 _CONNECTED_SESSIONS: dict[str, float] = {}
 
+# Counts every MCP call this process has served. The auto-summary sweep remembers the
+# value it saw at its last pass and skips the next pass when nothing has changed, so an
+# idle hosted database gets no sweep writes at all.
+_ACTIVITY_SEQ = 0
+
+# Off by default. The tunnel pass runs a database write every minute for as long as a
+# tunnel socket is open, which keeps a hosted database awake around the clock. Set
+# MERIDIAN_TUNNEL_KEEPALIVE=1 to turn it back on.
+TUNNEL_KEEPALIVE_ENABLED = os.environ.get("MERIDIAN_TUNNEL_KEEPALIVE", "").strip().lower() in (
+    "1", "true", "yes", "on",
+)
+
+
+# Hosted billing and dunning checks wake the hosted database, so they run at most every
+# HOSTED_CHECK_INTERVAL_S and only when the app has been used since the last run. Idle, they
+# still run once a day, so billing and dunning cannot fall more than a day behind.
+HOSTED_CHECK_INTERVAL_S = 6 * 3600
+HOSTED_CHECK_IDLE_CATCHUP_S = 24 * 3600
+
+
+def hosted_checks_due(
+    now,
+    last_run,
+    activity_seq,
+    last_run_activity_seq,
+    interval_s=HOSTED_CHECK_INTERVAL_S,
+    idle_catchup_s=HOSTED_CHECK_IDLE_CATCHUP_S,
+) -> bool:
+    """True when the hosted checks should run now (see the comment above)."""
+    elapsed = now - last_run
+    if elapsed < interval_s:
+        return False
+    if activity_seq != last_run_activity_seq:
+        return True
+    return elapsed >= idle_catchup_s
+
 
 def _mark_session_connected(session_id, now=None) -> None:
     """Record that *session_id* just proved it's alive (any tool call) so the
     keepalive loop holds its ``last_seen`` fresh through quiet, non-MCP work."""
+    global _ACTIVITY_SEQ
+    _ACTIVITY_SEQ += 1
     if not session_id:
         return
     _CONNECTED_SESSIONS[session_id] = time.monotonic() if now is None else now
@@ -444,7 +482,15 @@ async def _run_session_keepalive_loop(db, app=None) -> None:
         try:
             await asyncio.sleep(SESSION_KEEPALIVE_INTERVAL_S)
             await _keepalive_connected_sessions(db)
-            await _keepalive_tunnel_sessions(app)
+            if TUNNEL_KEEPALIVE_ENABLED:
+                await _keepalive_tunnel_sessions(app)
+            # Batched Redis command counter: flush on the batch window or a
+            # buffered-count threshold, never on every tick. No DB work otherwise.
+            try:
+                from . import redis_bridge as _redis_bridge  # noqa: PLC0415
+                await _redis_bridge.maybe_flush_pending_redis_command_counts(db)
+            except Exception:  # noqa: BLE001 — a counter flush never breaks the loop
+                pass
             # 56cd8712 — release the semantic model if it has gone idle, so the
             # ~90MB isn't pinned on a quiet box after a single escalation. No-op
             # when semantic is off / no model loaded; import is lazy + guarded.
@@ -664,65 +710,82 @@ async def lifespan(app: FastAPI):
 
     # v0.4.2 — periodic auto-summary task. Interval comes from env so
     # tests can run it on a sub-second cadence; default is ten minutes.
-    interval_s = float(os.environ.get("MERIDIAN_AUTO_SUMMARY_INTERVAL", 600))
+    # 3600 s: the sweep batches auto-summary, session expiry and the PID watchdog
+    # into one hourly pass. Lag of up to an hour is accepted so the hosted database
+    # can sleep between passes. Override with MERIDIAN_AUTO_SUMMARY_INTERVAL.
+    interval_s = float(os.environ.get("MERIDIAN_AUTO_SUMMARY_INTERVAL", 3600))
     app.state.last_storage_check_ts = 0.0  # epoch seconds
+    app.state.last_hosted_activity_seq = _ACTIVITY_SEQ  # activity seen at the last hosted run
+    app.state.last_daily_hosted_day = None  # local date of the last daily overage pass
 
     async def _auto_summary_loop() -> None:
         import time as _time
+        last_sweep_seq = _ACTIVITY_SEQ  # sweep only after an MCP call newer than this
         while True:
             try:
                 await asyncio.sleep(interval_s)
-                await db_module.run_auto_summary_cycle(db)
-                # Archive sessions silent for 24h+ so dead runs drop out of the
-                # active list and release any in_progress tasks they were holding.
-                try:
-                    await db_module.expire_inactive_sessions(db)
-                except Exception:  # noqa: BLE001
-                    pass
-                # v1.0.1 — PID watchdog: mark orphaned in_progress tasks as failed
-                try:
-                    stale = await db_module.get_in_progress_tasks_with_pid(db)
-                    for t in stale:
-                        pid = t.get("worker_pid")
-                        if pid is None:
-                            continue
-                        if not pid_is_alive(int(pid)):
-                            # PID is dead — mark the task failed. Use the
-                            # shared cross-platform probe: os.kill(pid, 0) on
-                            # Windows can emit a console CTRL+C event.
-                            await db_module.update_task(
-                                db, t["id"],
-                                status="failed",
-                                description=(
-                                    f"[claude-error] worker process died "
-                                    f"unexpectedly (PID {pid})"
-                                ),
-                            )
-                            # 769e24a7 — process death is one of the
-                            # terminal signals Dispatcher.
-                            # reconcile_active_leases watches for via
-                            # task_log status (this update_task call is
-                            # exactly what makes it observable). Wake the
-                            # dispatcher immediately, best-effort, instead
-                            # of leaving the freed capacity undiscovered
-                            # until its own next scheduled pass (up to
-                            # `interval` seconds later). No-op when the
-                            # dispatcher feature is disabled (the default)
-                            # or hasn't started yet — app.state.dispatcher
-                            # is only ever set by start_dispatcher_if_enabled.
-                            try:
-                                _dispatcher = getattr(app.state, "dispatcher", None)
-                                if _dispatcher is not None:
-                                    _dispatcher.trigger()
-                            except Exception:  # noqa: BLE001
-                                pass
-                except Exception:  # noqa: BLE001
-                    pass
-                # v1.0 — hourly storage overage check (hosted only)
+                # Sweep only if an MCP call has happened since the last sweep (see _ACTIVITY_SEQ).
+                sweep_due = _ACTIVITY_SEQ != last_sweep_seq
+                last_sweep_seq = _ACTIVITY_SEQ
+                if sweep_due:
+                    await db_module.run_auto_summary_cycle(db)
+                    # Archive sessions silent for 24h+ so dead runs drop out of the
+                    # active list and release any in_progress tasks they were holding.
+                    try:
+                        await db_module.expire_inactive_sessions(db)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    # v1.0.1 — PID watchdog: mark orphaned in_progress tasks as failed
+                    try:
+                        stale = await db_module.get_in_progress_tasks_with_pid(db)
+                        for t in stale:
+                            pid = t.get("worker_pid")
+                            if pid is None:
+                                continue
+                            if not pid_is_alive(int(pid)):
+                                # PID is dead — mark the task failed. Use the
+                                # shared cross-platform probe: os.kill(pid, 0) on
+                                # Windows can emit a console CTRL+C event.
+                                await db_module.update_task(
+                                    db, t["id"],
+                                    status="failed",
+                                    description=(
+                                        f"[claude-error] worker process died "
+                                        f"unexpectedly (PID {pid})"
+                                    ),
+                                )
+                                # 769e24a7 — process death is one of the
+                                # terminal signals Dispatcher.
+                                # reconcile_active_leases watches for via
+                                # task_log status (this update_task call is
+                                # exactly what makes it observable). Wake the
+                                # dispatcher immediately, best-effort, instead
+                                # of leaving the freed capacity undiscovered
+                                # until its own next scheduled pass (up to
+                                # `interval` seconds later). No-op when the
+                                # dispatcher feature is disabled (the default)
+                                # or hasn't started yet — app.state.dispatcher
+                                # is only ever set by start_dispatcher_if_enabled.
+                                try:
+                                    _dispatcher = getattr(app.state, "dispatcher", None)
+                                    if _dispatcher is not None:
+                                        _dispatcher.trigger()
+                                except Exception:  # noqa: BLE001
+                                    pass
+                    except Exception:  # noqa: BLE001
+                        pass
+                # v1.0 — storage overage, dunning and Redis budget checks (hosted only). Every 6 h, and
+                # only if the app was used since the last run (see hosted_checks_due).
                 if os.environ.get("MERIDIAN_HOSTED", "").lower() in ("1", "true", "yes"):
                     now_ts = _time.monotonic()
-                    if now_ts - app.state.last_storage_check_ts >= 3600:
+                    if hosted_checks_due(
+                        now_ts,
+                        app.state.last_storage_check_ts,
+                        _ACTIVITY_SEQ,
+                        app.state.last_hosted_activity_seq,
+                    ):
                         app.state.last_storage_check_ts = now_ts
+                        app.state.last_hosted_activity_seq = _ACTIVITY_SEQ
                         try:
                             from .hosted import run_storage_overage_check
                             await run_storage_overage_check(db)
@@ -740,10 +803,13 @@ async def lifespan(app: FastAPI):
                             await run_redis_overage_check(db)
                         except Exception:  # noqa: BLE001
                             pass
-                        # Daily at 3am: compute + storage overage check
+                        # Once a day, on the first hosted run after 3am local: compute + storage
+                        # overage check. The 6-hour cadence need not land on 3am itself.
                         import time as _time2
-                        _local_hour = _time2.localtime().tm_hour
-                        if _local_hour == 3:
+                        _local = _time2.localtime()
+                        _today = _time2.strftime("%Y-%m-%d", _local)
+                        if _local.tm_hour >= 3 and app.state.last_daily_hosted_day != _today:
+                            app.state.last_daily_hosted_day = _today
                             try:
                                 from .hosted import run_overage_check
                                 await run_overage_check(db)
@@ -848,6 +914,12 @@ async def lifespan(app: FastAPI):
 
     keepalive_task = asyncio.create_task(_run_session_keepalive_loop(db, app))
     app.state.keepalive_task = keepalive_task
+    # Cross-machine event bus: relay project events from the other Fly machines to
+    # this machine's WebSocket clients. Fails open when Redis is not configured.
+    from . import event_bus as _event_bus  # noqa: PLC0415
+    from .db import _deliver_event_local  # noqa: PLC0415
+    event_bus_task = asyncio.create_task(_event_bus.run_subscriber(_deliver_event_local))
+    app.state.event_bus_task = event_bus_task
 
     # 57f7f7ba — autonomous dispatcher daemon.
     # GUARDRAIL: DEFAULT OFF. start_dispatcher_if_enabled is a no-op unless
@@ -891,6 +963,20 @@ async def lifespan(app: FastAPI):
         watch_task.cancel()
         version_task.cancel()
         keepalive_task.cancel()
+        # Stop the cross-machine bus: pending publishes are cancelled, and the
+        # subscriber is awaited so its pubsub connection closes before shutdown.
+        _event_bus.cancel_inflight()
+        event_bus_task.cancel()
+        try:
+            await event_bus_task
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001 — shutdown must not fail here
+            pass
+        # Write buffered Redis command counts while the DB is still open.
+        try:
+            from . import redis_bridge as _redis_bridge  # noqa: PLC0415
+            await _redis_bridge.flush_pending_redis_command_counts(db)
+        except Exception:  # noqa: BLE001 — shutdown must not fail on a counter flush
+            pass
         try:
             await summary_task
         except (asyncio.CancelledError, Exception):  # noqa: BLE001
@@ -976,6 +1062,7 @@ from .routes.oauth import router as _oauth_router            # noqa: E402
 from .routes.a2a import router as _a2a_router                # noqa: E402
 from .routes.settings import router as _settings_router      # noqa: E402
 from .routes.desktop_research import router as _desktop_research_router  # noqa: E402
+from .routes.desktop_read import router as _desktop_read_router  # noqa: E402
 
 app.include_router(_oauth_router)
 app.include_router(_notes_router)
@@ -1002,6 +1089,7 @@ app.include_router(_tunnel_router)
 app.include_router(_a2a_router)
 app.include_router(_settings_router)
 app.include_router(_desktop_research_router)
+app.include_router(_desktop_read_router)
 
 from .routes.zotero import router as _zotero_router  # noqa: E402 — Zotero connect (POST /zotero/connect)
 

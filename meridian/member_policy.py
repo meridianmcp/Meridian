@@ -20,7 +20,7 @@ the one auth-database statement they already paid).
 This module is the single place that knows how to
   * resolve the effective policy for a person (``compute_effective_policy``),
   * turn a member's explicit project grants into their full scope, grants plus
-    the live one-level subprojects of those grants (``resolve_member_scope``),
+    the live subprojects of those grants, down to the depth cap (``resolve_member_scope``),
   * carry scope and policy together so no call site can hold one without the
     other (``ScopedProjectIds``),
   * decide which capabilities an operation needs (``classify_target`` and the
@@ -123,10 +123,11 @@ CAPABILITIES: Final[tuple[Capability, ...]] = (
         sentence="Create new subprojects under their project",
         denial="You do not have the Create subprojects permission in this workspace.",
         builtin_default=True,
-        covers=("creating a subproject under a top-level project in their scope",),
+        covers=("creating a subproject under a project in their scope (up to two levels deep)",),
         meaning=(
-            "Create a subproject under a top-level project inside the member's "
-            "scope. Also the 'nest' half of re-parenting, which additionally needs "
+            "Create a subproject under a project inside the member's scope, as long as "
+            "the result stays within two levels below a top-level project. Also the "
+            "'nest' half of re-parenting, which additionally needs "
             "Delete their project (moving a top-level project down) or Delete "
             "subprojects (moving a subproject between parents)."
         ),
@@ -666,7 +667,8 @@ async def resolve_member_scope(
     clamps, and policy rows in one auth-database statement. ``None`` scope
     (owner, workspace-wide member, non-member) returns immediately without
     opening the owner's database. Otherwise the explicit grants are expanded by
-    one live level with ``db.get_subproject_map`` on the owner's tenant database.
+    down the live hierarchy (every subproject up to the depth cap) with
+    ``db.get_subproject_map`` on the owner's tenant database.
     An empty grant list stays a scoped caller with an empty scope.
 
     ``tenant_db`` may be the owner's connection or a callable that opens it (see

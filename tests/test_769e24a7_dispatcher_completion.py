@@ -691,6 +691,13 @@ def test_real_lifespan_pid_watchdog_marks_dead_pid_failed_and_wakes_dispatcher(_
 
     asyncio.run(_set_up())
 
+    # The auto-summary sweep (which includes the PID watchdog) runs only after an
+    # MCP call, and each sweep consumes that signal. Register activity now, after
+    # the dead row exists, so a tick is guaranteed to see it. Without this, a tick
+    # that fired before the row was written leaves nothing to trigger a second sweep.
+    import meridian.server as server_module
+    server_module._mark_session_connected(sess["id"])
+
     # Real, UNSTARTED Dispatcher (never .start() — no background loop, no
     # worker spawning) planted exactly where the production watchdog looks
     # for it. .trigger() below is the real production method under test.

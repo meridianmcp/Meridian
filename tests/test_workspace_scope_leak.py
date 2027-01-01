@@ -1,7 +1,7 @@
 """Workspace-level reads must not leak to project-scoped members.
 
 A project-scoped member of someone else's workspace (an invite to one project, plus the
-one-level subprojects of that grant) reaches the owner's database through the
+subprojects of that grant, down to the depth cap) reaches the owner's database through the
 ``X-Workspace-Tenant-Id`` header. Project-owned data is scoped server-side; the
 workspace-level data (notes, decisions, settings, blog posts, the workspace sprint board)
 belongs to no project, so a project grant does not cover it. The same is true of the MCP
