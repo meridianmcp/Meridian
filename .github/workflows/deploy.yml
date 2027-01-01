@@ -588,10 +588,10 @@ jobs:
       # work, confirmed live: scoping each region to its OWN `scale count`
       # call forces real placement (`+1 machines ... region 'ord'`, an actual
       # machine created) instead of a combined, ambiguous multi-region count.
-      - name: Ensure 1 machine in ord (secondary region)
-        run: flyctl scale count 1 --region ord --app meridian-hosted --yes
-        env:
-          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+      # Cost decision (2026-12-15): prod runs one primary machine in iad. The ord
+      # machine is kept stopped and starts on demand, so this job no longer forces
+      # a running ord machine after each deploy. Fly bills a stopped machine only
+      # for its root filesystem.
       - name: Ensure 1 machine in iad (primary region)
         run: flyctl scale count 1 --region iad --app meridian-hosted --yes
         env:

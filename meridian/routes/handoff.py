@@ -266,6 +266,10 @@ async def generate_handoff_endpoint(
             timeout=90.0,
         )
     except asyncio.TimeoutError:
+        # The timed-out generate_handoff may have left work pending on the shared
+        # connection. Clear it before the L0 fallback reads through the same one.
+        from ..db.sprint_items import _rollback_best_effort  # noqa: PLC0415
+        await _rollback_best_effort(db)
         path, content = await handoff_module._generate_handoff_l0(db, project_id, data_dir)
         mode = "full"
         # 98aaccf4 — the L0 emergency fallback means this handoff's own

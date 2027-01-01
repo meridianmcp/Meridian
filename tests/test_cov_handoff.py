@@ -876,9 +876,15 @@ async def test_handoff_modes_render_same_effective_test_cmd_parallelism_branch_v
             )
         # No mode should ever surface the old hardcoded, now-stale values.
         assert "-n 3" not in content, f"mode={mode!r} leaked stale '-n 3' text"
-        assert "2150" not in content, (
+        # Assert on the rendered floor fields, not bare digits: a random ID in the
+        # handoff body (a UUID prefix) can contain "2150" by chance.
+        assert "passes 2150+" not in content, (
             f"mode={mode!r} leaked Meridian's own historical test count "
             "instead of this project's configured test_min=42"
+        )
+        assert 'test_floor="2150"' not in content, (
+            f"mode={mode!r} leaked Meridian's historical test_floor tag "
+            "instead of the configured test_min=42"
         )
 
 
